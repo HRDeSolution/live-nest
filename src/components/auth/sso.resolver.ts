@@ -48,14 +48,12 @@ export class SSOResolver {
   async ssoLogin(
     @Args('input') ssoLoginInput: SSOLoginInput,
   ): Promise<SSOLoginResult> {
-    this.logger.log('🔐 SSO Login request received via GraphQL');
+    
 
     try {
       const result = await this.ssoService.ssoLogin(ssoLoginInput.token);
 
-      this.logger.log(
-        `✅ SSO Login successful for ${result.user.email} (${result.existed ? 'existing' : 'new'} user)`,
-      );
+      
 
       return result;
     } catch (error) {

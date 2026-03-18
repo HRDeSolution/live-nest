@@ -102,9 +102,7 @@ export class MeetingMaterialController {
 
     await meeting.save();
 
-    this.logger.log(
-      `Material uploaded for meeting ${meetingId}: ${file.originalname}`,
-    );
+    
 
     return {
       success: true,

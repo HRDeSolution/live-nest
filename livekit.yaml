@@ -10,8 +10,8 @@ rtc:
     origins:
       - "http://localhost:3000"
       - "http://localhost:3001"
-      - "https://live.hrdeedu.co.kr"
-      - "https://api.hrdeedu.co.kr"
+      - "https://live.hrdeedu.com"
+      - "https://api.hrdeedu.com"
     allow_credentials: true
 
 turn:
@@ -41,7 +41,7 @@ egress:
   
   # Webhook configuration for recording events
   webhook:
-    url: "https://api.hrdeedu.co.kr/webhooks/egress"
+    url: "https://api.hrdeedu.com/webhooks/egress"
     api_key: "hrdesolutionsolutionhrde12345765432165651253434563242dfhjvbfd"
   
   # Output configuration

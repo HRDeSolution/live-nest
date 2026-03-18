@@ -61,7 +61,7 @@ export class SSOController {
   async ssoLogin(
     @Body('token') token: string,
   ): Promise<SSOLoginResponse> {
-    this.logger.log('🔐 SSO Login request received via REST API');
+    
 
     if (!token) {
       this.logger.error('❌ Token not provided in request body');
@@ -80,9 +80,7 @@ export class SSOController {
       // Determine redirect URL based on systemRole
       const redirectUrl = this.getDashboardUrl(result.user.systemRole);
 
-      this.logger.log(
-        `✅ SSO Login successful for ${result.user.user_id} (${result.user.displayName}) - ${result.existed ? 'existing' : 'new'} user`,
-      );
+      
 
       return {
         ...result,
@@ -119,7 +117,7 @@ export class SSOController {
   async ssoLoginGet(
     @Query('token') token: string,
   ): Promise<SSOLoginResponse> {
-    this.logger.log('🔐 SSO Login request received via GET (testing mode)');
+    
 
     if (!token) {
       this.logger.error('❌ Token not provided in query parameter');

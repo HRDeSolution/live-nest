@@ -1167,7 +1167,7 @@ export class MeetingService {
   // ✅ CLEANUP: Fix orphaned meetings in production
   async cleanupOrphanedMeetings(): Promise<{ fixed: number; deleted: number }> {
     try {
-      this.logger.log('[CLEANUP] Starting orphaned meetings cleanup...');
+      
       
       // Find all meetings with hostId references
       const meetings = await this.meetingModel.find({ hostId: { $exists: true } }).lean();
@@ -1198,18 +1198,18 @@ export class MeetingService {
                 currentHostId: participant.userId
               });
               fixed++;
-              this.logger.log(`[CLEANUP] Fixed meeting ${meeting._id} - assigned new host ${participant.userId}`);
+              
             }
           } else {
             // No participants - safe to delete
             await this.meetingModel.findByIdAndDelete(meeting._id);
             deleted++;
-            this.logger.log(`[CLEANUP] Deleted orphaned meeting ${meeting._id}`);
+            
           }
         }
       }
       
-      this.logger.log(`[CLEANUP] Cleanup complete - Fixed: ${fixed}, Deleted: ${deleted}`);
+      
       return { fixed, deleted };
     } catch (error) {
       this.logger.error(`[CLEANUP] Failed: ${error.message}`);

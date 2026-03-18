@@ -1,4 +1,4 @@
-import { Controller, Post, Body, Logger, HttpCode, HttpStatus } from '@nestjs/common';
+import { Controller, Post, Body, HttpCode, HttpStatus } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
 import { Model } from 'mongoose';
 import { Meeting } from '../../schemas/Meeting.model';
@@ -38,7 +38,6 @@ interface EgressWebhookPayload {
 
 @Controller('webhooks')
 export class WebhookController {
-  private readonly logger = new Logger(WebhookController.name);
 
   constructor(
     @InjectModel(Meeting.name) private meetingModel: Model<Meeting>,
@@ -48,7 +47,7 @@ export class WebhookController {
   @HttpCode(HttpStatus.OK)
   async handleEgressWebhook(@Body() payload: any) {
     // Client-side recording - no egress webhooks needed
-    this.logger.log(`[WEBHOOK] Egress webhook received but ignored - using client-side recording`);
+    
     return { success: true, message: 'Client-side recording - webhook ignored' };
   }
 }

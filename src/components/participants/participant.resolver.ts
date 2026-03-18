@@ -3,7 +3,7 @@ import { ParticipantService } from './participant.service';
 import { MeetingService } from '../meetings/meeting.service';
 import { AuthMember } from '../auth/decorators/authMember.decorator';
 import { AuthGuard } from '../auth/guards/auth.guard';
-import { UseGuards, Logger, Inject, forwardRef } from '@nestjs/common';
+import { UseGuards, Inject, forwardRef } from '@nestjs/common';
 import { Member } from '../../schemas/Member.model';
 import { ParticipantStatus, Role } from '../../libs/enums/enums';
 import { SignalingGateway } from '../signaling/signaling.gateway';
@@ -60,7 +60,6 @@ import {
 
 @Resolver(() => ParticipantWithLoginInfo)
 export class ParticipantResolver {
-  private readonly logger = new Logger(ParticipantResolver.name)
 
   constructor(
     private readonly participantService: ParticipantService,
@@ -754,7 +753,7 @@ export class ParticipantResolver {
       
       // ✅ Emit WebSocket event to notify new host with LiveKit token
       if (result.newLiveKitToken && result.newHostId) {
-        this.logger.log(`[TRANSFER_HOST] Emitting host-transfer event to: ${result.newHostId}`);
+        
         this.signalingGateway.emitHostTransfer(
           result.newHostId,
           result.newLiveKitToken,

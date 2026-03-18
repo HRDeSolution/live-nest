@@ -79,6 +79,28 @@ export class ParticipantService {
     private readonly livekitService: LivekitService,
   ) {}
 
+  private emitModerationCommand(command: {
+    type: 'FORCE_MUTE' | 'FORCE_CAMERA_OFF';
+    meetingId: string;
+    targetUserId: string;
+    byUserId: string;
+    reason?: string;
+  }): void {
+    try {
+      const EventEmitter = require('events');
+      if (!(global as any).moderationEmitter) {
+        (global as any).moderationEmitter = new EventEmitter();
+      }
+      (global as any).moderationEmitter.emit('moderationCommand', command);
+    } catch (error) {
+      this.logger.warn(`[MODERATION] Failed to emit moderation command: ${error?.message || error}`);
+    }
+  }
+
+  private getParticipantUserId(participant: ParticipantDocument): string | null {
+    return participant?.userId ? String(participant.userId) : null;
+  }
+
   async getParticipantsByMeeting(meetingId: string, userId: string): Promise<Participant[]> {
     // First, check if meeting exists
     const meeting = await this.meetingModel.findById(meetingId);
@@ -304,9 +326,9 @@ export class ParticipantService {
       const roomName = participant.meetingId.toString(); // Use meetingId directly as room name (matches token generation)
       const identity = participant.userId?.toString() || participant.displayName;
       
-      this.logger.log(`Attempting to disconnect participant ${identity} from LiveKit room ${roomName}`);
+      
       await this.livekitService.removeParticipant(roomName, identity);
-      this.logger.log(`Successfully disconnected participant ${identity} from LiveKit room ${roomName}`);
+      
     } catch (livekitError) {
       // Log error but don't fail the removal - participant might not be in LiveKit room
       this.logger.warn(`Failed to disconnect participant from LiveKit: ${livekitError.message}`);
@@ -618,7 +640,7 @@ export class ParticipantService {
       // Re-check after delay
       const recheckMeeting = await this.meetingModel.findById(participant.meetingId);
       if (recheckMeeting && recheckMeeting.participantCount <= 0 && recheckMeeting.status === MeetingStatus.LIVE) {
-        this.logger.log(`[LEAVE_MEETING] Participant count reached 0 - Auto-ending meeting ${participant.meetingId}`);
+        
         recheckMeeting.status = MeetingStatus.ENDED;
         recheckMeeting.endedAt = new Date();
         
@@ -630,14 +652,14 @@ export class ParticipantService {
         }
         
         await recheckMeeting.save();
-        this.logger.log(`[LEAVE_MEETING] Meeting ${participant.meetingId} auto-ended due to zero participants`);
+        
         
         // ✅ FIX: Notify frontend via event emitter
         if ((global as any).meetingEndEmitter) {
           (global as any).meetingEndEmitter.emit('meetingEnded', participant.meetingId);
         }
       } else {
-        this.logger.log(`[LEAVE_MEETING] Meeting ${participant.meetingId} participant count recovered, not ending`);
+        
       }
     }
     
@@ -881,15 +903,17 @@ export class ParticipantService {
       throw new NotFoundException('Meeting not found');
     }
 
-    // Verify host is authorized (host or co-host)
+    // Verify host is authorized (meeting host or co-host in this meeting)
+    const isCurrentHost = MeetingUtils.isCurrentMeetingHost(meeting, hostId);
     const hostParticipant = await this.participantModel.findOne({
       meetingId: new Types.ObjectId(meetingId),
       userId: new Types.ObjectId(hostId),
       role: { $in: [Role.HOST, Role.CO_HOST] },
+      status: { $in: [ParticipantStatus.ADMITTED, ParticipantStatus.APPROVED] },
     });
 
 
-    if (!hostParticipant) {
+    if (!isCurrentHost && !hostParticipant) {
       throw new ForbiddenException(
         'Only hosts and co-hosts can force mute participants',
       );
@@ -906,29 +930,35 @@ export class ParticipantService {
     }
 
     // Don't allow muting other hosts/co-hosts unless you're the main host
-    if (
-      targetParticipant.role === Role.HOST &&
-      hostParticipant.role !== Role.HOST
-    ) {
+    if (targetParticipant.role === Role.HOST && !isCurrentHost) {
       throw new ForbiddenException('Only the main host can mute other hosts');
     }
 
-    if (
-      targetParticipant.role === Role.CO_HOST &&
-      hostParticipant.role !== Role.HOST
-    ) {
+    if (targetParticipant.role === Role.CO_HOST && !isCurrentHost) {
       throw new ForbiddenException('Only the main host can mute co-hosts');
     }
 
     // Update participant's media state
     const updateData: any = {};
     if (track === MediaTrack.MIC) {
-      updateData.micState = MediaState.MUTED;
+      updateData.micState = MediaState.MUTED_BY_HOST;
     } else if (track === MediaTrack.CAMERA) {
-      updateData.cameraState = MediaState.OFF;
+      updateData.cameraState = MediaState.OFF_BY_HOST;
     }
 
     await this.participantModel.findByIdAndUpdate(participantId, updateData);
+
+    // Push a real-time moderation command to the target participant.
+    const targetUserId = this.getParticipantUserId(targetParticipant);
+    if (targetUserId) {
+      this.emitModerationCommand({
+        type: track === MediaTrack.CAMERA ? 'FORCE_CAMERA_OFF' : 'FORCE_MUTE',
+        meetingId,
+        targetUserId,
+        byUserId: hostId,
+        reason: reason || (track === MediaTrack.CAMERA ? 'Host turned off your camera' : 'Host muted your microphone'),
+      });
+    }
 
     return {
       success: true,
@@ -949,14 +979,16 @@ export class ParticipantService {
       throw new NotFoundException('Meeting not found');
     }
 
-    // Verify host is authorized (host or co-host)
+    // Verify host is authorized (meeting host or co-host in this meeting)
+    const isCurrentHost = MeetingUtils.isCurrentMeetingHost(meeting, hostId);
     const hostParticipant = await this.participantModel.findOne({
-      meetingId,
-      userId: hostId,
+      meetingId: new Types.ObjectId(meetingId),
+      userId: new Types.ObjectId(hostId),
       role: { $in: [Role.HOST, Role.CO_HOST] },
+      status: { $in: [ParticipantStatus.ADMITTED, ParticipantStatus.APPROVED] },
     });
 
-    if (!hostParticipant) {
+    if (!isCurrentHost && !hostParticipant) {
       throw new ForbiddenException(
         'Only hosts and co-hosts can force camera off participants',
       );
@@ -973,19 +1005,13 @@ export class ParticipantService {
     }
 
     // Don't allow turning off camera for other hosts/co-hosts unless you're the main host
-    if (
-      targetParticipant.role === Role.HOST &&
-      hostParticipant.role !== Role.HOST
-    ) {
+    if (targetParticipant.role === Role.HOST && !isCurrentHost) {
       throw new ForbiddenException(
         'Only the main host can turn off camera for other hosts',
       );
     }
 
-    if (
-      targetParticipant.role === Role.CO_HOST &&
-      hostParticipant.role !== Role.HOST
-    ) {
+    if (targetParticipant.role === Role.CO_HOST && !isCurrentHost) {
       throw new ForbiddenException(
         'Only the main host can turn off camera for co-hosts',
       );
@@ -993,8 +1019,20 @@ export class ParticipantService {
 
     // Update participant's camera state
     await this.participantModel.findByIdAndUpdate(participantId, {
-      cameraState: MediaState.OFF,
+      cameraState: MediaState.OFF_BY_HOST,
     });
+
+    // Push a real-time moderation command to the target participant.
+    const targetUserId = this.getParticipantUserId(targetParticipant);
+    if (targetUserId) {
+      this.emitModerationCommand({
+        type: 'FORCE_CAMERA_OFF',
+        meetingId,
+        targetUserId,
+        byUserId: hostId,
+        reason: reason || 'Host turned off your camera',
+      });
+    }
 
     return {
       success: true,
@@ -1019,18 +1057,7 @@ export class ParticipantService {
     }
 
     // 🔍 ADDITIONAL DEBUG: Log detailed comparison data
-    this.logger.debug(`[TRANSFER_HOST] Detailed comparison data:`, {
-      meetingHostId: meeting.hostId,
-      meetingHostIdType: typeof meeting.hostId,
-      meetingHostIdString: meeting.hostId?.toString(),
-      currentHostId: currentHostId,
-      currentHostIdType: typeof currentHostId,
-      currentHostIdString: currentHostId?.toString(),
-      userFromDB: user,
-      userFromDBId: user._id,
-      userFromDBIdType: typeof user._id,
-      userFromDBIdString: user._id?.toString()
-    });
+    
 
     // 🔍 CRITICAL DEBUG: Test the comparison logic directly
     const directComparison = meeting.hostId?.toString() === currentHostId?.toString();
@@ -1051,27 +1078,21 @@ export class ParticipantService {
       meeting.currentHostId // Pass currentHostId for transferred host support
     );
 
-    this.logger.debug(`[TRANSFER_HOST] Host validation result:`, hostValidation);
+    
     
     if (!hostValidation.isAuthorized) {
       this.logger.warn(`[TRANSFER_HOST] Failed - User ${currentHostId} is not authorized to transfer host role. Reason: ${hostValidation.reason}`);
       throw new ForbiddenException('Only the current host can transfer host role');
     }
 
-    this.logger.debug(`[TRANSFER_HOST] Looking for new host participant - meetingId: ${meetingId}, newHostParticipantId: ${newHostParticipantId}`);
+    
 
     const newHostParticipant = await this.participantModel.findOne({
       _id: new Types.ObjectId(newHostParticipantId),
       meetingId: new Types.ObjectId(meetingId),
     });
     
-    this.logger.debug(`[TRANSFER_HOST] New host participant search result:`, {
-      found: !!newHostParticipant,
-      participantId: newHostParticipant?._id,
-      participantUserId: newHostParticipant?.userId,
-      participantRole: newHostParticipant?.role,
-      participantStatus: newHostParticipant?.status
-    });
+    
     
     if (!newHostParticipant) throw new NotFoundException('New host participant not found');
     
@@ -1120,7 +1141,7 @@ export class ParticipantService {
         meetingRole: 'HOST' as any,
       });
       newLiveKitToken = token;
-      this.logger.log(`[TRANSFER_HOST] Generated new LiveKit token for new host: ${newHostParticipant.userId}`);
+      
     } catch (error) {
       this.logger.error(`[TRANSFER_HOST] Failed to generate LiveKit token: ${error.message}`);
       // Continue with transfer even if token generation fails
@@ -1434,8 +1455,8 @@ export class ParticipantService {
       throw new NotFoundException('Meeting not found');
     }
 
-    // Verify the user is the host
-    if (!MeetingUtils.isMeetingHost(meeting.hostId, hostId)) {
+    // Verify the user is the current host (original or transferred)
+    if (!MeetingUtils.isCurrentMeetingHost(meeting, hostId)) {
       throw new ForbiddenException('Only the meeting host can control screen sharing');
     }
 
@@ -1724,8 +1745,8 @@ export class ParticipantService {
       throw new NotFoundException('Meeting not found');
     }
 
-    // Verify the user is the host
-    if (!MeetingUtils.isMeetingHost(meeting.hostId, hostId)) {
+    // Verify the user is the current host (original or transferred)
+    if (!MeetingUtils.isCurrentMeetingHost(meeting, hostId)) {
       throw new ForbiddenException('Only the meeting host can lower participants\' hands');
     }
 
@@ -1857,8 +1878,8 @@ export class ParticipantService {
       throw new NotFoundException('Meeting not found');
     }
 
-    // Verify the user is the host
-    if (!MeetingUtils.isMeetingHost(meeting.hostId, hostId)) {
+    // Verify the user is the current host (original or transferred)
+    if (!MeetingUtils.isCurrentMeetingHost(meeting, hostId)) {
       throw new ForbiddenException('Only the meeting host can lower all hands');
     }
 
@@ -2104,7 +2125,7 @@ export class ParticipantService {
         ]
       });
       
-      this.logger.log(`[CLEAR_FAKE_PARTICIPANTS] Cleared ${result.deletedCount} fake participants for meeting ${meetingId}`);
+      
       return result.deletedCount;
     } catch (error) {
       this.logger.error(`[CLEAR_FAKE_PARTICIPANTS] Error: ${error.message}`);
@@ -2119,7 +2140,7 @@ export class ParticipantService {
    */
   async notifyMeetingStarted(meetingId: string): Promise<void> {
     try {
-      this.logger.log(`[NOTIFY_MEETING_STARTED] Meeting ${meetingId} has started`);
+      
       // This method can be used to trigger notifications or update meeting status
       // For now, it's a placeholder for future implementation
     } catch (error) {
@@ -2207,7 +2228,7 @@ export class ParticipantService {
           
           // ✅ FIX: Check if the last session is still open (prevent double counting)
           if (lastSession.leftAt) {
-            this.logger.log(`[CLEANUP_STALE_PARTICIPANTS] Session already closed for participant ${participant._id}`);
+            
           } else if (lastSession.joinedAt) {
             // Close the session
             lastSession.leftAt = now;
@@ -2224,7 +2245,7 @@ export class ParticipantService {
             
             if (sessionSum <= previousTotal) {
               participant.totalDurationSec = previousTotal + durationSec;
-              this.logger.log(`[CLEANUP_STALE_PARTICIPANTS] Closed session for participant ${participant._id} - Duration: ${durationSec}s (new total: ${participant.totalDurationSec}s)`);
+              
             } else {
               this.logger.warn(`[CLEANUP_STALE_PARTICIPANTS] Session duration already counted for participant ${participant._id}`);
             }
@@ -2239,7 +2260,7 @@ export class ParticipantService {
         cleanedCount++;
       }
 
-      this.logger.log(`[CLEANUP_STALE_PARTICIPANTS] Cleaned up ${cleanedCount} stale participants (threshold: ${thresholdSeconds}s)`);
+      
       return cleanedCount;
     } catch (error) {
       this.logger.error(`[CLEANUP_STALE_PARTICIPANTS] Error: ${error.message}`);
@@ -2259,7 +2280,7 @@ export class ParticipantService {
           leftAt: new Date()
         }
       );
-      this.logger.log(`[MARK_PARTICIPANT_AS_LEFT] Marked user ${userId} as LEFT`);
+      
     } catch (error) {
       this.logger.error(`[MARK_PARTICIPANT_AS_LEFT] Error: ${error.message}`);
     }
@@ -2271,7 +2292,7 @@ export class ParticipantService {
    */
   async markParticipantAsLeftInMeeting(userId: string, meetingId: string): Promise<void> {
     try {
-      this.logger.log(`[MARK_PARTICIPANT_AS_LEFT_IN_MEETING] Starting - user ${userId} in meeting ${meetingId}`);
+      
       
       // Find all participants for this user in this meeting who aren't already LEFT
       const participants = await this.participantModel.find({
@@ -2281,7 +2302,7 @@ export class ParticipantService {
       });
 
       if (participants.length === 0) {
-        this.logger.log(`[MARK_PARTICIPANT_AS_LEFT_IN_MEETING] No active participants found for user ${userId} in meeting ${meetingId}`);
+        
         return;
       }
 
@@ -2289,7 +2310,7 @@ export class ParticipantService {
       
       // Process each participant
       for (const participant of participants) {
-        this.logger.log(`[MARK_PARTICIPANT_AS_LEFT_IN_MEETING] Processing participant ${participant._id}`);
+        
         
         // ✅ CRITICAL FIX: Close any open sessions
         const sessions = participant.sessions || [];
@@ -2298,7 +2319,7 @@ export class ParticipantService {
           
           // ✅ FIX: Check if the last session is still open (prevent double counting)
           if (lastSession.leftAt) {
-            this.logger.log(`[MARK_PARTICIPANT_AS_LEFT_IN_MEETING] Last session already closed for participant ${participant._id}`);
+            
           } else if (lastSession.joinedAt) {
             // Close the session
             lastSession.leftAt = now;
@@ -2315,13 +2336,13 @@ export class ParticipantService {
             
             if (sessionSum <= previousTotal) {
               participant.totalDurationSec = previousTotal + durationSec;
-              this.logger.log(`[MARK_PARTICIPANT_AS_LEFT_IN_MEETING] Closed session for participant ${participant._id} - Duration: ${durationSec}s (new total: ${participant.totalDurationSec}s)`);
+              
             } else {
               this.logger.warn(`[MARK_PARTICIPANT_AS_LEFT_IN_MEETING] Session duration already counted for participant ${participant._id}`);
             }
           }
         } else {
-          this.logger.log(`[MARK_PARTICIPANT_AS_LEFT_IN_MEETING] No sessions found for participant ${participant._id}`);
+          
         }
         
         // Mark as LEFT
@@ -2330,7 +2351,7 @@ export class ParticipantService {
         // Save the participant with closed session
         await participant.save();
         
-        this.logger.log(`[MARK_PARTICIPANT_AS_LEFT_IN_MEETING] Successfully marked participant ${participant._id} as LEFT with closed session`);
+        
       }
       
       // Decrement meeting participant count
@@ -2342,7 +2363,7 @@ export class ParticipantService {
       
       // ✅ AUTO-END: If participant count reaches 0, automatically end the meeting
       if (updatedMeeting && updatedMeeting.participantCount <= 0 && updatedMeeting.status === MeetingStatus.LIVE) {
-        this.logger.log(`[MARK_PARTICIPANT_AS_LEFT_IN_MEETING] Participant count reached 0 - Auto-ending meeting ${meetingId}`);
+        
         updatedMeeting.status = MeetingStatus.ENDED;
         updatedMeeting.endedAt = new Date();
         
@@ -2354,10 +2375,10 @@ export class ParticipantService {
         }
         
         await updatedMeeting.save();
-        this.logger.log(`[MARK_PARTICIPANT_AS_LEFT_IN_MEETING] Meeting ${meetingId} auto-ended due to zero participants`);
+        
       }
       
-      this.logger.log(`[MARK_PARTICIPANT_AS_LEFT_IN_MEETING] Completed - Marked ${participants.length} participant(s) as LEFT for user ${userId} in meeting ${meetingId}`);
+      
     } catch (error) {
       this.logger.error(`[MARK_PARTICIPANT_AS_LEFT_IN_MEETING] Error: ${error.message}`, error.stack);
     }
@@ -2369,7 +2390,7 @@ export class ParticipantService {
    */
   async markParticipantAsLeftAcrossAllMeetings(userId: string): Promise<void> {
     try {
-      this.logger.log(`[MARK_PARTICIPANT_AS_LEFT_ACROSS_ALL] Starting - user ${userId}`);
+      
       
       // Find all active participants for this user across all meetings
       const participants = await this.participantModel.find({
@@ -2378,18 +2399,18 @@ export class ParticipantService {
       });
 
       if (participants.length === 0) {
-        this.logger.log(`[MARK_PARTICIPANT_AS_LEFT_ACROSS_ALL] No active participants found for user ${userId}`);
+        
         return;
       }
 
-      this.logger.log(`[MARK_PARTICIPANT_AS_LEFT_ACROSS_ALL] Found ${participants.length} active participant(s) for user ${userId}`);
+      
 
       const now = new Date();
       const meetingIds = new Set<string>();
       
       // Process each participant and close their sessions
       for (const participant of participants) {
-        this.logger.log(`[MARK_PARTICIPANT_AS_LEFT_ACROSS_ALL] Processing participant ${participant._id} in meeting ${participant.meetingId}`);
+        
         
         // ✅ CRITICAL FIX: Close any open sessions
         const sessions = participant.sessions || [];
@@ -2398,7 +2419,7 @@ export class ParticipantService {
           
           // ✅ FIX: Check if the last session is still open (prevent double counting)
           if (lastSession.leftAt) {
-            this.logger.log(`[MARK_PARTICIPANT_AS_LEFT_ACROSS_ALL] Session already closed for participant ${participant._id}`);
+            
           } else if (lastSession.joinedAt) {
             // Close the session
             lastSession.leftAt = now;
@@ -2415,7 +2436,7 @@ export class ParticipantService {
             
             if (sessionSum <= previousTotal) {
               participant.totalDurationSec = previousTotal + durationSec;
-              this.logger.log(`[MARK_PARTICIPANT_AS_LEFT_ACROSS_ALL] Closed session for participant ${participant._id} - Duration: ${durationSec}s (new total: ${participant.totalDurationSec}s)`);
+              
             } else {
               this.logger.warn(`[MARK_PARTICIPANT_AS_LEFT_ACROSS_ALL] Session duration already counted for participant ${participant._id}`);
             }
@@ -2450,7 +2471,7 @@ export class ParticipantService {
           // Re-check participant count after waiting (in case users reconnected)
           const recheckMeeting = await this.meetingModel.findById(meetingId);
           if (recheckMeeting && recheckMeeting.participantCount <= 0 && recheckMeeting.status === MeetingStatus.LIVE) {
-            this.logger.log(`[MARK_PARTICIPANT_AS_LEFT_ACROSS_ALL] Participant count reached 0 - Auto-ending meeting ${meetingId}`);
+            
             recheckMeeting.status = MeetingStatus.ENDED;
             recheckMeeting.endedAt = new Date();
             
@@ -2462,7 +2483,7 @@ export class ParticipantService {
             }
             
             await recheckMeeting.save();
-            this.logger.log(`[MARK_PARTICIPANT_AS_LEFT_ACROSS_ALL] Meeting ${meetingId} auto-ended due to zero participants`);
+            
             
             // ✅ FIX: Notify frontend via WebSocket that meeting ended
             if ((global as any).meetingEndEmitter) {
@@ -2471,14 +2492,14 @@ export class ParticipantService {
               this.logger.warn(`[MARK_PARTICIPANT_AS_LEFT_ACROSS_ALL] Meeting ${meetingId} ended but event emitter not available`);
             }
           } else {
-            this.logger.log(`[MARK_PARTICIPANT_AS_LEFT_ACROSS_ALL] Meeting ${meetingId} participant count recovered, not ending`);
+            
           }
         }
         
-        this.logger.log(`[MARK_PARTICIPANT_AS_LEFT_ACROSS_ALL] Decremented participant count for meeting ${meetingId}`);
+        
       }
       
-      this.logger.log(`[MARK_PARTICIPANT_AS_LEFT_ACROSS_ALL] Completed - marked ${participants.length} participant(s) as LEFT across ${meetingIds.size} meeting(s)`);
+      
     } catch (error) {
       this.logger.error(`[MARK_PARTICIPANT_AS_LEFT_ACROSS_ALL] Error: ${error.message}`);
       throw error;
@@ -2592,7 +2613,7 @@ export class ParticipantService {
         meetingId: meetingIdQuery 
       });
       
-      this.logger.log(`[UPDATE_PARTICIPANT_HEARTBEAT] Updated heartbeat for user ${userId} in meeting ${meetingId}, modified: ${updateResult.modifiedCount}`);
+      
       
       // ✅ CRITICAL FIX: Notify SignalingGateway to cancel grace period if user is in disconnectedUsers
       // This prevents marking active users as LEFT when WebSocket disconnects but HTTP heartbeats continue

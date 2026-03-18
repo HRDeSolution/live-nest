@@ -82,7 +82,7 @@ export class SSOJwtGuard implements CanActivate {
         ctx.switchToWs().getClient().phpJwt = jwtPayload;
       }
 
-      this.logger.log(`✅ SSO JWT verified for: ${jwtPayload.email}`);
+      
       return true;
     } catch (error) {
       this.logger.error(`❌ SSO JWT verification failed: ${error.message}`);

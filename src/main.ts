@@ -21,6 +21,9 @@ async function bootstrap() {
   const allowedOrigins = [
     process.env.PHP_WEBSITE_URL || 'https://livekit1.hrdeedu.com',  // PHP website domain
     process.env.NESTJS_FRONTEND_URL || 'https://live.hrdeedu.co.kr', // NestJS frontend domain
+    'https://live.hrdeedu.com',
+    'https://api.hrdeedu.com',
+    'https://api.onair.hrdeedu.com',
     'http://localhost:3000',  // Development frontend
     'http://localhost:3001',  // Alternative dev frontend
     'http://localhost:3007',  // Development backend

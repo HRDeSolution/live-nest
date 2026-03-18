@@ -32,6 +32,9 @@ interface AuthenticatedSocket extends Socket {
     origin: [
       'https://live.hrdeedu.co.kr',
       'https://api.hrdeedu.co.kr',
+      'https://live.hrdeedu.com',
+      'https://api.hrdeedu.com',
+      'https://api.onair.hrdeedu.com',
       'http://localhost:3000',
       'http://localhost:3001'
     ],
@@ -89,6 +92,46 @@ export class SignalingGateway
     (global as any).heartbeatEmitter.on('heartbeatReceived', ({ userId, meetingId }: { userId: string; meetingId: string }) => {
       this.handleHeartbeatReceived(userId, meetingId);
     });
+
+    if (!(global as any).moderationEmitter) {
+      const EventEmitter = require('events');
+      (global as any).moderationEmitter = new EventEmitter();
+    }
+    (global as any).moderationEmitter.on('moderationCommand', (payload: {
+      type: 'FORCE_MUTE' | 'FORCE_CAMERA_OFF';
+      meetingId: string;
+      targetUserId: string;
+      byUserId: string;
+      reason?: string;
+    }) => {
+      this.handleModerationCommand(payload);
+    });
+  }
+
+  private handleModerationCommand(payload: {
+    type: 'FORCE_MUTE' | 'FORCE_CAMERA_OFF';
+    meetingId: string;
+    targetUserId: string;
+    byUserId: string;
+    reason?: string;
+  }): void {
+    const targetSocket = Array.from(this.connectedUsers.values()).find(
+      (socket) => socket.user?._id === payload.targetUserId,
+    );
+
+    if (!targetSocket) {
+      return;
+    }
+
+    targetSocket.emit(payload.type, { reason: payload.reason, byUserId: payload.byUserId });
+    this.server.to(payload.meetingId).emit(
+      payload.type === 'FORCE_MUTE' ? 'USER_MUTED' : 'USER_CAMERA_OFF',
+      {
+        userId: payload.targetUserId,
+        byUserId: payload.byUserId,
+        reason: payload.reason,
+      },
+    );
   }
   
   /**
@@ -101,7 +144,6 @@ export class SignalingGateway
       if (gracePeriod) {
         clearTimeout(gracePeriod.timeoutId);
         this.disconnectedUsers.delete(userId);
-        console.log(`[SignalingGateway] User ${userId} sent HTTP heartbeat while in grace period, canceling LEFT status`);
         
         // Notify that user is still active
         this.server.to(meetingId).emit('USER_RECONNECTED', {
@@ -172,7 +214,6 @@ export class SignalingGateway
       if (gracePeriod) {
         clearTimeout(gracePeriod.timeoutId);
         this.disconnectedUsers.delete(userId);
-        console.log(`[SignalingGateway] User ${userId} reconnected within grace period, canceling LEFT status`);
         
         // Notify that user reconnected
         // Get all meetings this user might be in
@@ -244,7 +285,6 @@ export class SignalingGateway
             
             if (hasRecentHeartbeat) {
               // User is still active (sending heartbeats), cancel grace period
-              console.log(`[SignalingGateway] User ${userId} is still sending heartbeats, canceling LEFT status`);
               this.disconnectedUsers.delete(userId);
               return;
             }
@@ -253,7 +293,6 @@ export class SignalingGateway
             // Double-check: user might have reconnected but we missed it
             const stillDisconnected = this.disconnectedUsers.has(userId);
             if (stillDisconnected) {
-              console.log(`[SignalingGateway] Grace period expired for user ${userId}, marking as LEFT`);
               await this.participantService.markParticipantAsLeftAcrossAllMeetings(userId);
               this.disconnectedUsers.delete(userId);
             }
@@ -269,7 +308,6 @@ export class SignalingGateway
         timeoutId
       });
 
-      console.log(`[SignalingGateway] User ${userId} disconnected, grace period started (${this.RECONNECTION_GRACE_PERIOD_MS}ms)`);
 
       // Get all meetings this user was in by checking room users
       const activeMeetings = new Set<string>();
@@ -574,22 +612,30 @@ export class SignalingGateway
 
   @SubscribeMessage('HOST_LOWER_HAND')
   async handleHostLowerHand(
-    @MessageBody() data: { meetingId: string; participantId: string; reason?: string },
+    @MessageBody() data: { meetingId: string; participantId?: string; targetUserId?: string; reason?: string },
     @ConnectedSocket() client: AuthenticatedSocket,
   ) {
     if (!client.user) return;
 
-    const { meetingId, participantId, reason } = data;
+    const { meetingId, participantId, targetUserId, reason } = data;
+    const targetId = targetUserId || participantId;
+    if (!targetId) {
+      client.emit('HOST_LOWER_HAND_ERROR', {
+        message: 'Target user is required',
+      });
+      return;
+    }
 
     try {
       // Use the new WebSocket-only system
-      const handKey = `${meetingId}:${participantId}`;
+      const handKey = `${meetingId}:${targetId}`;
       
       // Check if hand is raised in our in-memory system
       if (!this.raisedHands.has(handKey)) {
         client.emit('HOST_LOWER_HAND_ERROR', { 
           message: 'Participant\'s hand is not currently raised',
-          participantId 
+          participantId: targetId,
+          targetUserId: targetId,
         });
         return;
       }
@@ -604,7 +650,9 @@ export class SignalingGateway
 
       // Broadcast to all participants in the meeting
       this.server.to(meetingId).emit('HAND_LOWERED_BY_HOST', {
-        userId: participantId,
+        userId: targetId,
+        targetUserId: targetId,
+        participantId: targetId,
         displayName,
         hostId: client.user._id,
         hostDisplayName: client.user.displayName,
@@ -617,7 +665,8 @@ export class SignalingGateway
       client.emit('HOST_LOWER_HAND_SUCCESS', {
         success: true,
         message: 'Participant\'s hand lowered successfully',
-        participantId,
+        participantId: targetId,
+        targetUserId: targetId,
         hasHandRaised: false,
         handLoweredAt: new Date(),
         reason,
@@ -625,7 +674,8 @@ export class SignalingGateway
     } catch (error) {
       client.emit('HOST_LOWER_HAND_ERROR', { 
         message: error.message || 'Failed to lower hand as host',
-        participantId 
+        participantId: targetId,
+        targetUserId: targetId,
       });
     }
   }
@@ -1107,6 +1157,8 @@ export class SignalingGateway
       // Broadcast to all participants in the meeting room
       const broadcastData = {
         userId,
+        targetUserId: userId,
+        participantId: userId,
         displayName,
         raisedAt: new Date(),
         meetingId
@@ -1130,7 +1182,7 @@ export class SignalingGateway
 
   @SubscribeMessage('LOWER_HAND')
   async handleLowerHand(
-    @MessageBody() data: { meetingId: string; participantId: string; userId?: string; displayName?: string; reason?: string },
+    @MessageBody() data: { meetingId: string; participantId?: string; userId?: string; targetUserId?: string; displayName?: string; reason?: string },
     @ConnectedSocket() client: AuthenticatedSocket,
   ) {
     try {
@@ -1140,10 +1192,10 @@ export class SignalingGateway
       }
 
       // Support both old format (userId) and new format (participantId)
-      const { meetingId, participantId, userId, displayName, reason } = data;
-      // ✅ FIX: Prefer userId over participantId to match the key used when raising
+      const { meetingId, participantId, userId, targetUserId, displayName, reason } = data;
+      // Prefer explicit targetUserId for canonical identity across systems.
       // When raising, we use: `${meetingId}:${userId}`, so we should use the same format
-      const userIdToUse = userId || participantId || client.user._id;
+      const userIdToUse = targetUserId || userId || participantId || client.user._id;
       const handKey = `${meetingId}:${userIdToUse}`;
 
       // Check if hand is raised - try both userId and participantId if they differ
@@ -1335,7 +1387,6 @@ export class SignalingGateway
         if (gracePeriod) {
           clearTimeout(gracePeriod.timeoutId);
           this.disconnectedUsers.delete(userId);
-          console.log(`[SignalingGateway] User ${userId} sending heartbeat while in grace period, canceling LEFT status`);
           
           // Notify that user is still active
           this.server.to(meetingId).emit('USER_RECONNECTED', {

@@ -33,17 +33,15 @@ export class LivekitResolver {
     @Args('identity') clientIdentity: string,
     @AuthMember() me: any,
   ) {
-    this.logger.log(
-      `[CREATE_LIVEKIT_TOKEN] Attempt - Meeting ID: ${meetingId}, User ID: ${me._id}, Email: ${me.email}, Display Name: ${me.displayName}`,
-    );
+    
     try {
       // CRITICAL FIX: Validate user data before token creation
       if (!me || !me._id) {
         throw new Error('User not authenticated or missing user ID');
       }
       
-      // Use client-provided identity if available, otherwise use authenticated user ID
-      const userId = clientIdentity || String(me._id);
+      // Canonical identity contract: LiveKit identity always matches authenticated user ID.
+      const userId = String(me._id);
       const userName = me.displayName || me.email || `User_${userId}`;
       
       // 1) verify member can join the meeting & load meetingRole (HOST/CO_HOST/…)
@@ -97,9 +95,7 @@ export class LivekitResolver {
 
       const result = JSON.stringify(tokenData);
 
-      this.logger.log(
-        `[CREATE_LIVEKIT_TOKEN] Success - Meeting ID: ${meetingId}, Identity: ${userId}, Original User ID: ${me._id}, Meeting Role: ${meetingRole}, Token Length: ${token?.length || 0}`,
-      );
+      
       return result;
     } catch (error) {
       this.logger.error(

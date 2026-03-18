@@ -33,7 +33,7 @@ export class SSOService {
       );
     }
     
-    this.logger.log('✅ SSO Service initialized with JWT_SECRET_KEY');
+    
   }
 
   /**
@@ -49,7 +49,7 @@ export class SSOService {
         algorithms: ['HS256'], // PHP typically uses HS256
       }) as PHPJwtPayload;
 
-      this.logger.log(`✅ JWT verified for user: ${decoded.user_id} (${decoded.name})`);
+      
 
       // Validate required fields for PHP JWT structure
       if (!decoded.user_id || !decoded.name) {
@@ -73,7 +73,7 @@ export class SSOService {
         platform: decoded.platform || 'hrde_archive', // Default platform if not provided
       };
 
-      this.logger.log(`✅ Extracted member_type: ${memberType} from JWT payload`);
+      
 
       return normalizedPayload;
     } catch (error) {
@@ -132,18 +132,18 @@ export class SSOService {
 
       if (existingUser) {
         // ✅ USER EXISTS - UPDATE email and systemRole if different
-        this.logger.log(`🔄 Found existing user in DB for SSO: ${user_id} (${name})`);
+        
         
         // UPDATE: email if it's different
         if (existingUser.email !== email) {
-          this.logger.log(`⚠️ Email changed from ${existingUser.email} to ${email}`);
+          
           existingUser.email = email;
         }
         
         // ✅ CRITICAL FIX: Update systemRole if it's different from JWT
         // This ensures admin users always have correct role even if database was wrong
         if (existingUser.systemRole !== systemRole) {
-          this.logger.log(`⚠️ SystemRole changed from ${existingUser.systemRole} to ${systemRole} for user ${user_id}`);
+          
           existingUser.systemRole = systemRole;
         }
         
@@ -157,7 +157,7 @@ export class SSOService {
         };
       } else {
         // ✅ USER DOESN'T EXIST - CREATE
-        this.logger.log(`✨ Creating new user from SSO: ${user_id} (${name})`);
+        
 
         // Create new user WITHOUT password (SSO users don't need password in this system)
         const newUser = new this.memberModel({
@@ -205,9 +205,7 @@ export class SSOService {
     // Step 3: Generate NestJS JWT token for future API calls
     const nestToken = await this.authService.createToken(syncResult.user);
 
-    this.logger.log(
-      `✅ SSO Login successful for ${syncResult.user.email} (${syncResult.existed ? 'existing' : 'new'} user)`,
-    );
+    
 
     return {
       success: true,

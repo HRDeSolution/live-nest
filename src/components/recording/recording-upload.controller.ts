@@ -64,13 +64,7 @@ export class RecordingUploadController {
     @Body() body: RecordingUploadDto,
   ) {
     try {
-      this.logger.log(`[CLIENT_RECORDING] Upload started:`, {
-        meetingId: body.meetingId,
-        userId: body.userId,
-        fileName: file.filename,
-        originalName: file.originalname,
-        size: file.size,
-      });
+      
 
       if (!file) {
         throw new BadRequestException('No recording file provided');
@@ -91,15 +85,15 @@ export class RecordingUploadController {
       const meetingName = body.recordingName || body.meetingId || 'Meeting';
       const finalFileName = `${meetingName}_${dateStr}_${timeStr}.mp4`;
       
-      this.logger.log(`[CLIENT_RECORDING] Generated filename: ${finalFileName}`);
-      this.logger.log(`[CLIENT_RECORDING] Original file: ${file.originalname}, isWebM: ${isWebM}`);
+      
+      
 
       // Convert WebM to MP4 for better seeking support
       let finalFilePath = file.path;
       if (isWebM) {
         try {
           finalFilePath = await this.convertWebMToMP4(file.path, finalFileName);
-          this.logger.log(`[CLIENT_RECORDING] ✅ Converted WebM to MP4: ${finalFilePath}`);
+          
         } catch (conversionError) {
           this.logger.warn(`[CLIENT_RECORDING] ⚠️ WebM to MP4 conversion failed, using original: ${conversionError.message}`);
           // If conversion fails, use original file but change extension in filename
@@ -124,12 +118,12 @@ export class RecordingUploadController {
         // Clean up original file
         if (fs.existsSync(file.path)) {
           fs.unlinkSync(file.path);
-          this.logger.log(`[CLIENT_RECORDING] Original file cleaned up: ${file.path}`);
+          
         }
         // Clean up converted file if different from original
         if (finalFilePath !== file.path && fs.existsSync(finalFilePath)) {
           fs.unlinkSync(finalFilePath);
-          this.logger.log(`[CLIENT_RECORDING] Converted file cleaned up: ${finalFilePath}`);
+          
         }
       } catch (cleanupError) {
         this.logger.warn(`[CLIENT_RECORDING] Warning: Could not clean up local file: ${cleanupError.message}`);
@@ -139,8 +133,8 @@ export class RecordingUploadController {
       const vodServerUrl = process.env.VOD_SERVER_RECORDINGS_URL || 'https://i-vod1.hrdeedu.co.kr/recordings';
       const recordingUrl = `${vodServerUrl}/${finalFileName}`;
 
-      this.logger.log(`[CLIENT_RECORDING] ✅ Recording uploaded successfully: ${recordingUrl}`);
-      this.logger.log(`[CLIENT_RECORDING] Final file size: ${finalFileSize} bytes (original: ${file.size} bytes)`);
+      
+      
 
       // Auto-create VOD entry in database
       try {
@@ -159,7 +153,7 @@ export class RecordingUploadController {
         });
 
         await newVod.save();
-        this.logger.log(`[CLIENT_RECORDING] ✅ VOD entry created: ${newVod._id} for meeting ${body.meetingId}`);
+        
       } catch (vodError) {
         this.logger.error(`[CLIENT_RECORDING] ❌ Failed to create VOD entry: ${vodError.message}`);
         // Don't fail the upload if VOD creation fails
@@ -226,7 +220,7 @@ export class RecordingUploadController {
     // -crf 23: Good quality setting (lower = better quality, higher = smaller file)
     const ffmpegCommand = `ffmpeg -i "${inputPath}" -c:v libx264 -c:a aac -preset medium -crf 23 -movflags +faststart -y "${outputPath}"`;
     
-    this.logger.log(`[FFMPEG] Converting WebM to MP4: ${inputPath} -> ${outputPath}`);
+    
     
     try {
       const { stdout, stderr } = await execAsync(ffmpegCommand, {
@@ -235,7 +229,7 @@ export class RecordingUploadController {
       });
       
       if (stderr) {
-        this.logger.log(`[FFMPEG] FFmpeg stderr: ${stderr}`);
+        
       }
       
       if (!fs.existsSync(outputPath)) {
@@ -244,7 +238,7 @@ export class RecordingUploadController {
       
       const inputStats = fs.statSync(inputPath);
       const outputStats = fs.statSync(outputPath);
-      this.logger.log(`[FFMPEG] ✅ Conversion complete. Input: ${inputStats.size} bytes, Output: ${outputStats.size} bytes`);
+      
       
       return outputPath;
     } catch (error) {
@@ -255,7 +249,7 @@ export class RecordingUploadController {
 
   private async uploadToVodServer(localFilePath: string, fileName: string): Promise<boolean> {
     try {
-      this.logger.log(`[VOD_UPLOAD] Uploading to VOD server: ${fileName}`);
+      
 
       const FormData = require('form-data');
       const formData = new FormData();
@@ -280,7 +274,7 @@ export class RecordingUploadController {
       });
 
       if (response.status === 200 || response.status === 201) {
-        this.logger.log(`[VOD_UPLOAD] ✅ Upload successful: ${fileName}`);
+        
         return true;
       } else {
         this.logger.error(`[VOD_UPLOAD] ❌ VOD server returned status: ${response.status}`);
