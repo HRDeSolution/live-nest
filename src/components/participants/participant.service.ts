@@ -295,8 +295,22 @@ export class ParticipantService {
 
   async removeParticipant(participantId: string, hostId: string) {
     // Find the participant
-    const participant = await this.participantModel.findById(participantId);
+    const isValidObjectId = Types.ObjectId.isValid(participantId);
+    
+    const query: any = {};
+    if (isValidObjectId) {
+      query.$or = [
+        { _id: participantId },
+        { userId: participantId }
+      ];
+    } else {
+      query.identity = participantId;
+    }
+
+    const participant = await this.participantModel.findOne(query);
+
     if (!participant) {
+      this.logger.warn(`[REMOVE_PARTICIPANT] Participant not found for ID: ${participantId}`);
       throw new NotFoundException('Participant not found');
     }
 
@@ -335,7 +349,7 @@ export class ParticipantService {
     }
 
     // Remove the participant
-    await this.participantModel.findByIdAndDelete(participantId);
+    await this.participantModel.findByIdAndDelete(participant._id);
 
     // Update participant count
     await this.meetingModel.findByIdAndUpdate(participant.meetingId, {
@@ -920,12 +934,23 @@ export class ParticipantService {
     }
 
     // Find target participant
-    const targetParticipant = await this.participantModel.findOne({
-      _id: participantId,
-      meetingId,
-    });
+    const isValidObjectId = Types.ObjectId.isValid(participantId);
+    
+    const query: any = { meetingId };
+    
+    if (isValidObjectId) {
+      query.$or = [
+        { _id: participantId },
+        { userId: participantId }
+      ];
+    } else {
+      query.identity = participantId;
+    }
+
+    const targetParticipant = await this.participantModel.findOne(query);
 
     if (!targetParticipant) {
+      this.logger.warn(`Participant not found for ID: ${participantId} in meeting: ${meetingId}`);
       throw new NotFoundException('Participant not found');
     }
 
@@ -946,7 +971,7 @@ export class ParticipantService {
       updateData.cameraState = MediaState.OFF_BY_HOST;
     }
 
-    await this.participantModel.findByIdAndUpdate(participantId, updateData);
+    await this.participantModel.findByIdAndUpdate(targetParticipant._id, updateData);
 
     // Push a real-time moderation command to the target participant.
     const targetUserId = this.getParticipantUserId(targetParticipant);
@@ -995,12 +1020,23 @@ export class ParticipantService {
     }
 
     // Find target participant
-    const targetParticipant = await this.participantModel.findOne({
-      _id: participantId,
-      meetingId,
-    });
+    const isValidObjectId = Types.ObjectId.isValid(participantId);
+    
+    const query: any = { meetingId };
+    
+    if (isValidObjectId) {
+      query.$or = [
+        { _id: participantId },
+        { userId: participantId }
+      ];
+    } else {
+      query.identity = participantId;
+    }
+
+    const targetParticipant = await this.participantModel.findOne(query);
 
     if (!targetParticipant) {
+      this.logger.warn(`Participant not found for ID: ${participantId} in meeting: ${meetingId}`);
       throw new NotFoundException('Participant not found');
     }
 
@@ -1018,7 +1054,7 @@ export class ParticipantService {
     }
 
     // Update participant's camera state
-    await this.participantModel.findByIdAndUpdate(participantId, {
+    await this.participantModel.findByIdAndUpdate(targetParticipant._id, {
       cameraState: MediaState.OFF_BY_HOST,
     });
 
@@ -1480,7 +1516,7 @@ export class ParticipantService {
       updateData.screenShareInfo = screenShareInfo;
     }
 
-    await this.participantModel.findByIdAndUpdate(participantId, updateData);
+    await this.participantModel.findByIdAndUpdate(targetParticipant._id, updateData);
 
     const action = screenState === MediaState.ON ? 'enabled' : 'disabled';
     return {
@@ -1500,7 +1536,19 @@ export class ParticipantService {
     const { participantId, screenShareInfo, screenState } = input;
 
     // Find the participant
-    const participant = await this.participantModel.findById(participantId);
+    const isValidObjectId = Types.ObjectId.isValid(participantId);
+    
+    const query: any = {};
+    if (isValidObjectId) {
+      query.$or = [
+        { _id: participantId },
+        { userId: participantId }
+      ];
+    } else {
+      query.identity = participantId;
+    }
+
+    const participant = await this.participantModel.findOne(query);
     if (!participant) {
       throw new NotFoundException('Participant not found');
     }
@@ -1519,7 +1567,7 @@ export class ParticipantService {
       updateData.screenState = screenState;
     }
 
-    await this.participantModel.findByIdAndUpdate(participantId, updateData);
+    await this.participantModel.findByIdAndUpdate(targetParticipant._id, updateData);
 
     return {
       success: true,
@@ -1659,7 +1707,19 @@ export class ParticipantService {
     const { participantId, reason } = input;
 
     // Find the participant
-    const participant = await this.participantModel.findById(participantId);
+    const isValidObjectId = Types.ObjectId.isValid(participantId);
+    
+    const query: any = {};
+    if (isValidObjectId) {
+      query.$or = [
+        { _id: participantId },
+        { userId: participantId }
+      ];
+    } else {
+      query.identity = participantId;
+    }
+
+    const participant = await this.participantModel.findOne(query);
     if (!participant) {
       throw new NotFoundException('Participant not found');
     }
@@ -1682,7 +1742,7 @@ export class ParticipantService {
 
     // Raise hand
     const now = new Date();
-    await this.participantModel.findByIdAndUpdate(participantId, {
+    await this.participantModel.findByIdAndUpdate(participant._id, {
       hasHandRaised: true,
       handRaisedAt: now,
       handLoweredAt: undefined,
@@ -1703,7 +1763,19 @@ export class ParticipantService {
     const { participantId, reason } = input;
 
     // Find the participant
-    const participant = await this.participantModel.findById(participantId);
+    const isValidObjectId = Types.ObjectId.isValid(participantId);
+    
+    const query: any = {};
+    if (isValidObjectId) {
+      query.$or = [
+        { _id: participantId },
+        { userId: participantId }
+      ];
+    } else {
+      query.identity = participantId;
+    }
+
+    const participant = await this.participantModel.findOne(query);
     if (!participant) {
       throw new NotFoundException('Participant not found');
     }
@@ -1720,7 +1792,7 @@ export class ParticipantService {
 
     // Lower hand
     const now = new Date();
-    await this.participantModel.findByIdAndUpdate(participantId, {
+    await this.participantModel.findByIdAndUpdate(participant._id, {
       hasHandRaised: false,
       handLoweredAt: now,
     });
@@ -1751,7 +1823,19 @@ export class ParticipantService {
     }
 
     // Find the participant
-    const participant = await this.participantModel.findById(participantId);
+    const isValidObjectId = Types.ObjectId.isValid(participantId);
+    
+    const query: any = {};
+    if (isValidObjectId) {
+      query.$or = [
+        { _id: participantId },
+        { userId: participantId }
+      ];
+    } else {
+      query.identity = participantId;
+    }
+
+    const participant = await this.participantModel.findOne(query);
     if (!participant) {
       throw new NotFoundException('Participant not found');
     }
@@ -1768,7 +1852,7 @@ export class ParticipantService {
 
     // Lower hand
     const now = new Date();
-    await this.participantModel.findByIdAndUpdate(participantId, {
+    await this.participantModel.findByIdAndUpdate(participant._id, {
       hasHandRaised: false,
       handLoweredAt: now,
     });

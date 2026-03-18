@@ -1617,4 +1617,29 @@ export class SignalingGateway
       timestamp: new Date().toISOString(),
     });
   }
+
+  @SubscribeMessage('RECORDING_ANNOUNCEMENT')
+  async handleRecordingAnnouncement(
+    @MessageBody() data: { 
+      meetingId: string; 
+      message: string; 
+      type: string; 
+      timestamp: string;
+      fromUser: string;
+    },
+    @ConnectedSocket() client: AuthenticatedSocket,
+  ) {
+    if (!client.user) return;
+
+    const { meetingId } = data;
+
+    // Broadcast recording announcement to all participants in the meeting room
+    this.server.to(meetingId).emit('RECORDING_ANNOUNCEMENT', {
+      message: data.message,
+      type: data.type,
+      timestamp: data.timestamp,
+      fromUser: data.fromUser,
+      meetingId: data.meetingId
+    });
+  }
 }
