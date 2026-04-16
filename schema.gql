@@ -598,6 +598,7 @@ type Mutation {
   createLivekitToken(meetingId: String!, identity: String!): String!
   endLivekitRoom(meetingId: String!): String!
   kickLivekitParticipant(meetingId: String!, identity: String!): String!
+  requestVideoPublishSlot(meetingId: String!, identity: String!): String!
   uploadVodFile(input: CreateVodFileInput!, file: String!): VodUploadResponse!
   createVodUrl(input: CreateVodUrlInput!): VodUrlResponse!
   createVOD(input: CreateVodFileInput!): VodWithMeeting!

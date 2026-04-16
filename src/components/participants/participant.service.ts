@@ -12,6 +12,7 @@ import { HostValidationUtil } from '../../utils/host-validation.util';
 import { MeetingUtils } from '../../utils/meeting-utils';
 import { InjectModel } from '@nestjs/mongoose';
 import { Model, Types } from 'mongoose';
+import { TrackSource, TrackType } from 'livekit-server-sdk';
 import {
   Participant,
   ParticipantDocument,
@@ -101,6 +102,99 @@ export class ParticipantService {
     return participant?.userId ? String(participant.userId) : null;
   }
 
+  private buildMeetingIdQuery(meetingId: string) {
+    if (!Types.ObjectId.isValid(meetingId)) {
+      return meetingId;
+    }
+
+    return { $in: [new Types.ObjectId(meetingId), meetingId] };
+  }
+
+  private normalizeMeetingId(meetingId: string): Types.ObjectId {
+    if (!Types.ObjectId.isValid(meetingId)) {
+      throw new BadRequestException('Invalid meeting ID');
+    }
+
+    return new Types.ObjectId(meetingId);
+  }
+
+  private ensureOpenSession(participant: ParticipantDocument, now: Date): void {
+    const sessions = participant.sessions || [];
+    const lastSession = sessions[sessions.length - 1];
+
+    if (!lastSession || !lastSession.joinedAt || lastSession.leftAt) {
+      sessions.push({
+        joinedAt: now,
+        leftAt: undefined,
+        durationSec: 0,
+      });
+    }
+
+    participant.sessions = sessions;
+  }
+
+  private async getLivekitParticipantMediaStatus(
+    meetingId: string,
+    participant: ParticipantDocument,
+  ): Promise<{
+    participantFound: boolean;
+    micPublishing: boolean;
+    cameraPublishing: boolean;
+  }> {
+    try {
+      const candidateIdentities = new Set<string>();
+      const participantIdentity = (participant as any)?.identity;
+      if (participantIdentity) {
+        candidateIdentities.add(String(participantIdentity));
+      }
+      if (participant?.userId) {
+        candidateIdentities.add(String(participant.userId));
+      }
+
+      const livekitParticipants = await this.livekitService.listParticipants(meetingId);
+      const livekitParticipant = livekitParticipants.find((p: any) =>
+        candidateIdentities.has(String(p?.identity || '')),
+      );
+
+      if (!livekitParticipant) {
+        return {
+          participantFound: false,
+          micPublishing: false,
+          cameraPublishing: false,
+        };
+      }
+
+      const tracks = livekitParticipant.tracks || [];
+      const micPublishing = tracks.some(
+        (track: any) =>
+          track?.type === TrackType.AUDIO &&
+          track?.source === TrackSource.MICROPHONE &&
+          track?.muted !== true,
+      );
+      const cameraPublishing = tracks.some(
+        (track: any) =>
+          track?.type === TrackType.VIDEO &&
+          track?.source === TrackSource.CAMERA &&
+          track?.muted !== true,
+      );
+
+      return {
+        participantFound: true,
+        micPublishing,
+        cameraPublishing,
+      };
+    } catch (error) {
+      this.logger.warn(
+        `[MODERATION] Failed to inspect LiveKit media state for participant ${participant?._id}: ${error?.message || error}`,
+      );
+      return {
+        participantFound: false,
+        micPublishing: false,
+        cameraPublishing: false,
+      };
+    }
+  }
+
   async getParticipantsByMeeting(meetingId: string, userId: string): Promise<Participant[]> {
     // First, check if meeting exists
     const meeting = await this.meetingModel.findById(meetingId);
@@ -119,19 +213,27 @@ export class ParticipantService {
     const statusFilter = { $in: [ParticipantStatus.ADMITTED, ParticipantStatus.APPROVED] };
 
     const participants = await this.participantModel.find({
-      meetingId: new Types.ObjectId(meetingId),
+      meetingId: this.buildMeetingIdQuery(meetingId),
       status: statusFilter
-    }).populate('userId', 'email displayName systemRole avatarUrl');
+    })
+      .sort({ updatedAt: -1, createdAt: -1 })
+      .populate('userId', 'email displayName systemRole avatarUrl');
 
     // Filter out participants where userId populate failed (user was deleted)
-    const validParticipants = participants.filter(participant => {
+    const participantByUserId = new Map<string, ParticipantDocument>();
+    for (const participant of participants) {
       if (!participant.userId) {
-        return false;
+        continue;
       }
-      return true;
-    });
 
-    return validParticipants;
+      const populatedUser = participant.userId as any;
+      const participantUserId = String(populatedUser?._id || populatedUser);
+      if (!participantByUserId.has(participantUserId)) {
+        participantByUserId.set(participantUserId, participant);
+      }
+    }
+
+    return Array.from(participantByUserId.values());
   }
 
   async getParticipantStats(meetingId: string, userId: string) {
@@ -148,7 +250,7 @@ export class ParticipantService {
     if (!isHost) {
       // Check if user is a participant in this meeting
       const userParticipant = await this.participantModel.findOne({
-        meetingId,
+        meetingId: this.buildMeetingIdQuery(meetingId),
         userId: new Types.ObjectId(userId),
         status: { $in: ['APPROVED', 'ADMITTED'] },
       });
@@ -161,7 +263,9 @@ export class ParticipantService {
       );
     }
 
-    const participants = await this.participantModel.find({ meetingId }).lean();
+    const participants = await this.participantModel.find({
+      meetingId: this.buildMeetingIdQuery(meetingId),
+    }).lean();
 
     const stats = {
       totalParticipants: participants.length,
@@ -472,7 +576,7 @@ export class ParticipantService {
 
     if (userId) {
       const existingParticipant = await this.participantModel.findOne({
-        meetingId: new Types.ObjectId(meetingId),
+        meetingId: this.buildMeetingIdQuery(meetingId),
         userId: new Types.ObjectId(userId),
       });
 
@@ -482,12 +586,39 @@ export class ParticipantService {
         existingParticipant.displayName = realDisplayName;
 
         const prevStatus = existingParticipant.status;
+        const now = new Date();
+        
+        // ✅ FIX: Close any open session before creating a new one (prevents totalDurationSec bug)
+        const sessions = existingParticipant.sessions || [];
+        if (sessions.length > 0) {
+          const lastSession = sessions[sessions.length - 1];
+          // Close the previous session if it's still open
+          if (lastSession.joinedAt && !lastSession.leftAt) {
+            const durationSec = Math.floor(
+              (now.getTime() - new Date(lastSession.joinedAt).getTime()) / 1000
+            );
+            if (durationSec >= 0) {
+              lastSession.leftAt = now;
+              lastSession.durationSec = durationSec;
+              
+              // Update totalDurationSec with double-counting prevention
+              const previousTotal = existingParticipant.totalDurationSec || 0;
+              const sessionSum = sessions
+                .filter(s => s.leftAt && (s.durationSec !== undefined && s.durationSec !== null))
+                .reduce((sum, s) => sum + (s.durationSec || 0), 0);
+              
+              if (sessionSum <= previousTotal) {
+                existingParticipant.totalDurationSec = previousTotal + durationSec;
+              }
+            }
+          }
+        }
 
         if (isHost) {
           // Host joins immediately
           existingParticipant.status = ParticipantStatus.ADMITTED;
           const sessionToAdd = {
-            joinedAt: new Date(),
+            joinedAt: now,
             leftAt: undefined,
             durationSec: 0,
           };
@@ -504,10 +635,21 @@ export class ParticipantService {
             existingParticipant.status = ParticipantStatus.WAITING;
             // IMPORTANT: do NOT create a session while waiting
           } else {
+            const maxParticipants =
+              meeting.maxParticipants || this.livekitService.getMaxParticipants();
+            if (
+              prevStatus !== ParticipantStatus.ADMITTED &&
+              meeting.participantCount >= maxParticipants
+            ) {
+              throw new ForbiddenException(
+                'This room is full. Please try again later.',
+              );
+            }
+
             // Meeting is live => admit and start a session
             existingParticipant.status = ParticipantStatus.ADMITTED;
             existingParticipant.sessions.push({
-              joinedAt: new Date(),
+              joinedAt: now,
               leftAt: undefined,
               durationSec: 0,
             });
@@ -535,6 +677,16 @@ export class ParticipantService {
 
     // Determine initial status based on waiting room logic
     const initialStatus = shouldGoToWaitingRoom ? ParticipantStatus.WAITING : ParticipantStatus.ADMITTED;
+
+    if (!isHost && initialStatus === ParticipantStatus.ADMITTED) {
+      const maxParticipants =
+        meeting.maxParticipants || this.livekitService.getMaxParticipants();
+      if (meeting.participantCount >= maxParticipants) {
+        throw new ForbiddenException(
+          'This room is full. Please try again later.',
+        );
+      }
+    }
 
 
     // Create new participant with appropriate status
@@ -812,7 +964,7 @@ export class ParticipantService {
     if (!isHost) {
       // Check if user is a participant in this meeting
       const userParticipant = await this.participantModel.findOne({
-        meetingId,
+        meetingId: this.buildMeetingIdQuery(meetingId),
         userId: new Types.ObjectId(userId),
         status: { $in: ['APPROVED', 'ADMITTED'] },
       });
@@ -826,7 +978,7 @@ export class ParticipantService {
     }
 
     const stats = await this.participantModel.aggregate([
-      { $match: { meetingId: new Types.ObjectId(meetingId) } },
+      { $match: { meetingId: this.buildMeetingIdQuery(meetingId) } },
       {
         $group: {
           _id: '$status',
@@ -920,7 +1072,7 @@ export class ParticipantService {
     // Verify host is authorized (meeting host or co-host in this meeting)
     const isCurrentHost = MeetingUtils.isCurrentMeetingHost(meeting, hostId);
     const hostParticipant = await this.participantModel.findOne({
-      meetingId: new Types.ObjectId(meetingId),
+      meetingId: this.buildMeetingIdQuery(meetingId),
       userId: new Types.ObjectId(hostId),
       role: { $in: [Role.HOST, Role.CO_HOST] },
       status: { $in: [ParticipantStatus.ADMITTED, ParticipantStatus.APPROVED] },
@@ -933,25 +1085,32 @@ export class ParticipantService {
       );
     }
 
-    // Find target participant
-    const isValidObjectId = Types.ObjectId.isValid(participantId);
-    
-    const query: any = { meetingId };
-    
-    if (isValidObjectId) {
-      query.$or = [
-        { _id: participantId },
-        { userId: participantId }
-      ];
-    } else {
-      query.identity = participantId;
+    // Find target participant - try findById first, then fallback to userId match
+    this.logger.log(`[FORCE_MUTE] participantId="${participantId}", meetingId="${meetingId}"`);
+    let targetParticipant = null;
+
+    if (Types.ObjectId.isValid(participantId)) {
+      targetParticipant = await this.participantModel.findById(participantId);
+      if (!targetParticipant) {
+        targetParticipant = await this.participantModel.findOne({ userId: participantId });
+      }
+    }
+    if (!targetParticipant) {
+      targetParticipant = await this.participantModel.findOne({ identity: participantId });
     }
 
-    const targetParticipant = await this.participantModel.findOne(query);
+    this.logger.log(`[FORCE_MUTE] Result: ${targetParticipant ? `_id=${targetParticipant._id}, userId=${targetParticipant.userId}, meeting=${targetParticipant.meetingId}` : 'NOT FOUND'}`);
 
     if (!targetParticipant) {
-      this.logger.warn(`Participant not found for ID: ${participantId} in meeting: ${meetingId}`);
+      const allInMeeting = await this.participantModel.find({
+        meetingId: this.buildMeetingIdQuery(meetingId),
+      }).select('_id userId displayName status').lean();
+      this.logger.warn(`[FORCE_MUTE] All in meeting: ${JSON.stringify(allInMeeting.map(p => ({ _id: String(p._id), uId: String(p.userId), n: p.displayName, s: p.status })))}`);
       throw new NotFoundException('Participant not found');
+    }
+
+    if (targetParticipant.meetingId.toString() !== meetingId) {
+      throw new ForbiddenException('Participant does not belong to this meeting');
     }
 
     // Don't allow muting other hosts/co-hosts unless you're the main host
@@ -961,6 +1120,48 @@ export class ParticipantService {
 
     if (targetParticipant.role === Role.CO_HOST && !isCurrentHost) {
       throw new ForbiddenException('Only the main host can mute co-hosts');
+    }
+
+    const livekitMediaStatus = await this.getLivekitParticipantMediaStatus(
+      meetingId,
+      targetParticipant,
+    );
+
+    if (track === MediaTrack.MIC) {
+      const currentMicState = targetParticipant.micState;
+      const alreadyMutedInDb =
+        currentMicState === MediaState.OFF ||
+        currentMicState === MediaState.MUTED ||
+        currentMicState === MediaState.MUTED_BY_HOST;
+      const alreadyMuted =
+        livekitMediaStatus.participantFound
+          ? !livekitMediaStatus.micPublishing
+          : alreadyMutedInDb;
+
+      if (alreadyMuted) {
+        this.logger.log(`[FORCE_MUTE] Participant mic already off/muted (state: ${currentMicState})`);
+        return {
+          success: true,
+          message: '참가자의 마이크가 이미 음소거되어 있습니다.',
+        };
+      }
+    } else if (track === MediaTrack.CAMERA) {
+      const currentCameraState = targetParticipant.cameraState;
+      const alreadyCameraOffInDb =
+        currentCameraState === MediaState.OFF ||
+        currentCameraState === MediaState.OFF_BY_HOST;
+      const alreadyCameraOff =
+        livekitMediaStatus.participantFound
+          ? !livekitMediaStatus.cameraPublishing
+          : alreadyCameraOffInDb;
+
+      if (alreadyCameraOff) {
+        this.logger.log(`[FORCE_MUTE] Participant camera already off (state: ${currentCameraState})`);
+        return {
+          success: true,
+          message: "Participant's camera is already off",
+        };
+      }
     }
 
     // Update participant's media state
@@ -1007,7 +1208,7 @@ export class ParticipantService {
     // Verify host is authorized (meeting host or co-host in this meeting)
     const isCurrentHost = MeetingUtils.isCurrentMeetingHost(meeting, hostId);
     const hostParticipant = await this.participantModel.findOne({
-      meetingId: new Types.ObjectId(meetingId),
+      meetingId: this.buildMeetingIdQuery(meetingId),
       userId: new Types.ObjectId(hostId),
       role: { $in: [Role.HOST, Role.CO_HOST] },
       status: { $in: [ParticipantStatus.ADMITTED, ParticipantStatus.APPROVED] },
@@ -1019,25 +1220,32 @@ export class ParticipantService {
       );
     }
 
-    // Find target participant
-    const isValidObjectId = Types.ObjectId.isValid(participantId);
-    
-    const query: any = { meetingId };
-    
-    if (isValidObjectId) {
-      query.$or = [
-        { _id: participantId },
-        { userId: participantId }
-      ];
-    } else {
-      query.identity = participantId;
+    // Find target participant - try findById first, then fallback to userId match
+    this.logger.log(`[FORCE_CAMERA_OFF] participantId="${participantId}", meetingId="${meetingId}"`);
+    let targetParticipant = null;
+
+    if (Types.ObjectId.isValid(participantId)) {
+      targetParticipant = await this.participantModel.findById(participantId);
+      if (!targetParticipant) {
+        targetParticipant = await this.participantModel.findOne({ userId: participantId });
+      }
+    }
+    if (!targetParticipant) {
+      targetParticipant = await this.participantModel.findOne({ identity: participantId });
     }
 
-    const targetParticipant = await this.participantModel.findOne(query);
+    this.logger.log(`[FORCE_CAMERA_OFF] Result: ${targetParticipant ? `_id=${targetParticipant._id}, userId=${targetParticipant.userId}, meeting=${targetParticipant.meetingId}` : 'NOT FOUND'}`);
 
     if (!targetParticipant) {
-      this.logger.warn(`Participant not found for ID: ${participantId} in meeting: ${meetingId}`);
+      const allInMeeting = await this.participantModel.find({
+        meetingId: this.buildMeetingIdQuery(meetingId),
+      }).select('_id userId displayName status').lean();
+      this.logger.warn(`[FORCE_CAMERA_OFF] All in meeting: ${JSON.stringify(allInMeeting.map(p => ({ _id: String(p._id), uId: String(p.userId), n: p.displayName, s: p.status })))}`);
       throw new NotFoundException('Participant not found');
+    }
+
+    if (targetParticipant.meetingId.toString() !== meetingId) {
+      throw new ForbiddenException('Participant does not belong to this meeting');
     }
 
     // Don't allow turning off camera for other hosts/co-hosts unless you're the main host
@@ -1051,6 +1259,28 @@ export class ParticipantService {
       throw new ForbiddenException(
         'Only the main host can turn off camera for co-hosts',
       );
+    }
+
+    const livekitMediaStatus = await this.getLivekitParticipantMediaStatus(
+      meetingId,
+      targetParticipant,
+    );
+
+    const currentCameraState = targetParticipant.cameraState;
+    const alreadyCameraOffInDb =
+      currentCameraState === MediaState.OFF ||
+      currentCameraState === MediaState.OFF_BY_HOST;
+    const alreadyCameraOff =
+      livekitMediaStatus.participantFound
+        ? !livekitMediaStatus.cameraPublishing
+        : alreadyCameraOffInDb;
+
+    if (alreadyCameraOff) {
+      this.logger.log(`[FORCE_CAMERA_OFF] Participant camera already off (state: ${currentCameraState})`);
+      return {
+        success: true,
+        message: "Participant's camera is already off",
+      };
     }
 
     // Update participant's camera state
@@ -1125,7 +1355,7 @@ export class ParticipantService {
 
     const newHostParticipant = await this.participantModel.findOne({
       _id: new Types.ObjectId(newHostParticipantId),
-      meetingId: new Types.ObjectId(meetingId),
+      meetingId: this.buildMeetingIdQuery(meetingId),
     });
     
     
@@ -1147,7 +1377,7 @@ export class ParticipantService {
 
     // Find current host participant to demote
     const currentHostParticipant = await this.participantModel.findOne({
-      meetingId: new Types.ObjectId(meetingId),
+      meetingId: this.buildMeetingIdQuery(meetingId),
       $or: [
         { userId: new Types.ObjectId(currentHostId) },
         { 'userId._id': new Types.ObjectId(currentHostId) }
@@ -1248,12 +1478,10 @@ export class ParticipantService {
 
     // Get all participants with their session data
     
-    // Convert string meetingId to ObjectId if needed
-    const ObjectId = require('mongoose').Types.ObjectId;
-    const meetingIdObj = ObjectId.isValid(meetingId) ? new ObjectId(meetingId) : meetingId;
+    const meetingIdQuery = this.buildMeetingIdQuery(meetingId);
     
     const participants = await this.participantModel
-      .find({ meetingId: meetingIdObj })
+      .find({ meetingId: meetingIdQuery })
       .populate('userId', 'email displayName firstName lastName systemRole avatarUrl organization department')
       .sort({ createdAt: 1 })
       .lean();
@@ -1516,7 +1744,7 @@ export class ParticipantService {
       updateData.screenShareInfo = screenShareInfo;
     }
 
-    await this.participantModel.findByIdAndUpdate(targetParticipant._id, updateData);
+    await this.participantModel.findByIdAndUpdate(participant._id, updateData);
 
     const action = screenState === MediaState.ON ? 'enabled' : 'disabled';
     return {
@@ -1567,7 +1795,7 @@ export class ParticipantService {
       updateData.screenState = screenState;
     }
 
-    await this.participantModel.findByIdAndUpdate(targetParticipant._id, updateData);
+    await this.participantModel.findByIdAndUpdate(participant._id, updateData);
 
     return {
       success: true,
@@ -1644,7 +1872,7 @@ export class ParticipantService {
   async getActiveScreenSharers(meetingId: string): Promise<ScreenShareInfo[]> {
     const participants = await this.participantModel
       .find({
-        meetingId,
+        meetingId: this.buildMeetingIdQuery(meetingId),
         screenState: MediaState.ON,
       })
       .select('_id displayName screenState screenShareInfo createdAt')
@@ -1668,7 +1896,7 @@ export class ParticipantService {
     excludeParticipantId?: string,
   ): Promise<{ isConflict: boolean; conflictingParticipant?: ScreenShareInfo }> {
     let query: any = {
-      meetingId,
+      meetingId: this.buildMeetingIdQuery(meetingId),
       screenState: MediaState.ON,
       screenShareInfo,
     };
@@ -1969,7 +2197,7 @@ export class ParticipantService {
 
     // Find all participants with raised hands
     const participantsWithRaisedHands = await this.participantModel.find({
-      meetingId,
+      meetingId: this.buildMeetingIdQuery(meetingId),
       hasHandRaised: true,
     });
 
@@ -2025,7 +2253,7 @@ export class ParticipantService {
 
     const participant = await this.participantModel.findOne({
       userId: new Types.ObjectId(userId),
-      meetingId: new Types.ObjectId(meetingId)
+      meetingId: this.buildMeetingIdQuery(meetingId)
     }).populate('userId', 'email displayName systemRole avatarUrl');
 
 
@@ -2052,7 +2280,7 @@ export class ParticipantService {
 
     const waitingParticipants = await this.participantModel
       .find({
-        meetingId: new Types.ObjectId(meetingId),
+        meetingId: this.buildMeetingIdQuery(meetingId),
         status: ParticipantStatus.WAITING
       })
       .populate('userId', 'email displayName systemRole avatarUrl')
@@ -2167,7 +2395,7 @@ export class ParticipantService {
 
     // Find all waiting participants
     const waitingParticipants = await this.participantModel.find({
-      meetingId: new Types.ObjectId(meetingId),
+      meetingId: this.buildMeetingIdQuery(meetingId),
       status: ParticipantStatus.WAITING
     });
 
@@ -2200,7 +2428,7 @@ export class ParticipantService {
   async clearFakeParticipants(meetingId: string): Promise<number> {
     try {
       const result = await this.participantModel.deleteMany({
-        meetingId: new Types.ObjectId(meetingId),
+        meetingId: this.buildMeetingIdQuery(meetingId),
         // Add any criteria to identify fake participants
         $or: [
           { displayName: { $regex: /^fake|test|dummy/i } },
@@ -2381,7 +2609,7 @@ export class ParticipantService {
       // Find all participants for this user in this meeting who aren't already LEFT
       const participants = await this.participantModel.find({
         userId: new Types.ObjectId(userId),
-        meetingId: new Types.ObjectId(meetingId),
+        meetingId: this.buildMeetingIdQuery(meetingId),
         status: { $ne: ParticipantStatus.LEFT }
       });
 
@@ -2596,60 +2824,65 @@ export class ParticipantService {
    */
   async updateParticipantPresence(userId: string, meetingId: string, socketId: string): Promise<void> {
     try {
-      
-      // FIXED: Handle both ObjectId and string meetingId formats
-      const meetingIdQuery = Types.ObjectId.isValid(meetingId) 
-        ? { $in: [new Types.ObjectId(meetingId), meetingId] } // Search for both ObjectId and string
-        : meetingId; // If not valid ObjectId, use as string
-      
-      // First, try to update existing participant (handle both ObjectId and string meetingId)
-      const updateResult = await this.participantModel.updateMany(
-        { 
-          userId: new Types.ObjectId(userId), 
-          meetingId: meetingIdQuery, 
-          status: { $ne: 'LEFT' } 
-        },
-        {
-          lastSeenAt: new Date(),
-          socketId,
-          status: 'ADMITTED' // FIXED: Use proper status enum value
-        }
+      const now = new Date();
+      const userObjectId = new Types.ObjectId(userId);
+      const normalizedMeetingId = this.normalizeMeetingId(meetingId);
+      const meetingIdQuery = this.buildMeetingIdQuery(meetingId);
+
+      const participants = await this.participantModel
+        .find({
+          userId: userObjectId,
+          meetingId: meetingIdQuery,
+        })
+        .sort({ updatedAt: -1, createdAt: -1 });
+
+      const activeParticipant = participants.find(
+        (participant) => participant.status !== ParticipantStatus.LEFT,
       );
+      const participantToUpdate = activeParticipant || participants[0];
+      let shouldIncrementParticipantCount = false;
 
-
-      // If no participant was updated, create a new one
-      if (updateResult.modifiedCount === 0) {
-        
+      if (!participantToUpdate) {
         // Get user info for the new participant
         const user = await this.memberModel.findById(userId);
         if (!user) {
           throw new Error(`User ${userId} not found`);
         }
 
-        // FIXED: Always use ObjectId for meetingId to ensure consistency
-        const normalizedMeetingId = Types.ObjectId.isValid(meetingId) 
-          ? new Types.ObjectId(meetingId) 
-          : new Types.ObjectId(meetingId);
-
-        // Create new participant record
         const newParticipant = new this.participantModel({
-          userId: new Types.ObjectId(userId),
+          userId: userObjectId,
           meetingId: normalizedMeetingId,
           displayName: user.displayName,
-          status: 'ADMITTED', // FIXED: Use proper status enum value
-          lastSeenAt: new Date(),
+          status: ParticipantStatus.ADMITTED,
+          lastSeenAt: now,
           socketId,
-          joinedAt: new Date()
+          sessions: [
+            {
+              joinedAt: now,
+              leftAt: undefined,
+              durationSec: 0,
+            },
+          ],
+          totalDurationSec: 0,
         });
 
         await newParticipant.save();
-
-        // Update meeting participant count
-        await this.meetingModel.findByIdAndUpdate(normalizedMeetingId, {
-          $inc: { participantCount: 1 }
-        });
-
+        shouldIncrementParticipantCount = true;
       } else {
+        const wasLeft = participantToUpdate.status === ParticipantStatus.LEFT;
+        participantToUpdate.lastSeenAt = now;
+        participantToUpdate.socketId = socketId;
+        participantToUpdate.status = ParticipantStatus.ADMITTED;
+        this.ensureOpenSession(participantToUpdate, now);
+        await participantToUpdate.save();
+
+        shouldIncrementParticipantCount = wasLeft;
+      }
+
+      if (shouldIncrementParticipantCount) {
+        await this.meetingModel.findByIdAndUpdate(normalizedMeetingId, {
+          $inc: { participantCount: 1 },
+        });
       }
     } catch (error) {
       this.logger.error(`[UPDATE_PARTICIPANT_PRESENCE] Error: ${error.message}`);
@@ -2664,41 +2897,42 @@ export class ParticipantService {
    */
   async updateParticipantHeartbeat(userId: string, meetingId: string): Promise<void> {
     try {
-      
-      // FIXED: Handle both ObjectId and string meetingId formats
-      const meetingIdQuery = Types.ObjectId.isValid(meetingId) 
-        ? { $in: [new Types.ObjectId(meetingId), meetingId] } // Search for both ObjectId and string
-        : meetingId; // If not valid ObjectId, use as string
-      
-      // First, check if participants exist
-      const existingParticipants = await this.participantModel.find({ 
-        userId: new Types.ObjectId(userId), 
-        meetingId: meetingIdQuery 
-      });
-      
-      // Update heartbeat for ALL participants (including LEFT ones) - they're sending heartbeats so they're active
-      const updateResult = await this.participantModel.updateMany(
-        { 
-          userId: new Types.ObjectId(userId), 
-          meetingId: meetingIdQuery 
-        },
-        {
-          $set: {
-            lastSeenAt: new Date(),
-            status: 'ADMITTED' // FIXED: Always set to ADMITTED if they're sending heartbeats
-          }
+      const now = new Date();
+      const userObjectId = new Types.ObjectId(userId);
+      const normalizedMeetingId = this.normalizeMeetingId(meetingId);
+      const meetingIdQuery = this.buildMeetingIdQuery(meetingId);
+
+      const participants = await this.participantModel
+        .find({
+          userId: userObjectId,
+          meetingId: meetingIdQuery,
+        })
+        .sort({ updatedAt: -1, createdAt: -1 });
+
+      if (participants.length === 0) {
+        this.logger.warn(
+          `[UPDATE_PARTICIPANT_HEARTBEAT] No participant found for user ${userId} in meeting ${meetingId}`,
+        );
+      } else {
+        const activeParticipant = participants.find(
+          (participant) => participant.status !== ParticipantStatus.LEFT,
+        );
+        const participantToUpdate = activeParticipant || participants[0];
+        const wasLeft = participantToUpdate.status === ParticipantStatus.LEFT;
+
+        participantToUpdate.lastSeenAt = now;
+        participantToUpdate.status = ParticipantStatus.ADMITTED;
+        this.ensureOpenSession(participantToUpdate, now);
+
+        await participantToUpdate.save();
+
+        if (wasLeft) {
+          await this.meetingModel.findByIdAndUpdate(normalizedMeetingId, {
+            $inc: { participantCount: 1 },
+          });
         }
-      );
-      
-      
-      // Verify the update worked
-      const updatedParticipants = await this.participantModel.find({ 
-        userId: new Types.ObjectId(userId), 
-        meetingId: meetingIdQuery 
-      });
-      
-      
-      
+      }
+
       // ✅ CRITICAL FIX: Notify SignalingGateway to cancel grace period if user is in disconnectedUsers
       // This prevents marking active users as LEFT when WebSocket disconnects but HTTP heartbeats continue
       // Use global event emitter pattern (same as meeting start/end events)

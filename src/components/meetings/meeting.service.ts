@@ -38,6 +38,10 @@ export class MeetingService {
     private readonly participantService: ParticipantService,
   ) {}
 
+  private getDefaultMaxParticipants(): number {
+    return this.livekitService.getMaxParticipants();
+  }
+
   // CREATE MEETING
   async createMeeting(createInput: CreateMeetingInput, userId: string) {
 
@@ -90,6 +94,12 @@ export class MeetingService {
         }
       }
 
+      const defaultMaxParticipants = this.getDefaultMaxParticipants();
+      const resolvedMaxParticipants =
+        typeof maxParticipants === 'number' && maxParticipants > 0
+          ? maxParticipants
+          : defaultMaxParticipants;
+
       // Create new meeting
       const newMeeting = new this.meetingModel({
         title,
@@ -97,7 +107,7 @@ export class MeetingService {
         isPrivate: isPrivate || false,
         scheduledFor: parsedScheduledFor,
         durationMin: duration,
-        maxParticipants: maxParticipants ?? 100,
+        maxParticipants: resolvedMaxParticipants,
         hostId: new Types.ObjectId(userId), // Original tutor/creator (never changes)
         currentHostId: new Types.ObjectId(userId), // Initially same as hostId
         inviteCode,
@@ -126,7 +136,7 @@ export class MeetingService {
         scheduledFor: savedMeeting.scheduledFor,
         durationMin: savedMeeting.durationMin,
         duration: savedMeeting.durationMin,
-        maxParticipants: savedMeeting.maxParticipants || 100,
+        maxParticipants: savedMeeting.maxParticipants || defaultMaxParticipants,
         participantCount: savedMeeting.participantCount,
         hostId: originalHostId.toString(),
         host: savedMeeting.hostId,
@@ -629,7 +639,7 @@ export class MeetingService {
         endedAt: meeting.endedAt,
         durationMin: meeting.durationMin,
         duration: meeting.durationMin,
-        maxParticipants: meeting.maxParticipants || 100,
+        maxParticipants: meeting.maxParticipants || this.getDefaultMaxParticipants(),
         status: meeting.status,
         inviteCode: meeting.inviteCode,
         participantCount: meeting.participantCount,
@@ -694,6 +704,8 @@ export class MeetingService {
 
       // 🔧 FIX: Removed duplicate cleanup to prevent participant deletion issues
 
+      const maxParticipants = meeting.maxParticipants || this.getDefaultMaxParticipants();
+
       // Admit all waiting participants when meeting starts
       try {
         const waitingParticipants = await this.participantModel.find({
@@ -701,9 +713,22 @@ export class MeetingService {
           status: ParticipantStatus.WAITING
         });
 
-        // Admit all waiting participants
+        const availableSlots = Math.max(0, maxParticipants - meeting.participantCount);
+        const participantsToAdmit =
+          availableSlots > 0
+            ? waitingParticipants.slice(0, availableSlots)
+            : [];
+        const skippedCount = waitingParticipants.length - participantsToAdmit.length;
+
+        if (skippedCount > 0) {
+          this.logger.warn(
+            `[START_MEETING] Room capacity reached (${maxParticipants}). ${skippedCount} waiting participants not admitted.`,
+          );
+        }
+
+        // Admit waiting participants within capacity
         const now = new Date();
-        for (const participant of waitingParticipants) {
+        for (const participant of participantsToAdmit) {
           participant.status = ParticipantStatus.ADMITTED;
           participant.sessions.push({
             joinedAt: now,
@@ -714,9 +739,9 @@ export class MeetingService {
         }
 
         // Update participant count
-        if (waitingParticipants.length > 0) {
+        if (participantsToAdmit.length > 0) {
           await this.meetingModel.findByIdAndUpdate(meetingId, {
-            $inc: { participantCount: waitingParticipants.length },
+            $inc: { participantCount: participantsToAdmit.length },
           });
         }
 
@@ -727,7 +752,7 @@ export class MeetingService {
 
       // Fix: Create LiveKit room when meeting starts
       try {
-        await this.livekitService.createRoom(meetingId, 50); // Create room with max 50 participants
+        await this.livekitService.createRoom(meetingId, maxParticipants);
       } catch (error) {
         this.logger.error(`[START_MEETING] Failed to create LiveKit room: ${error.message}`);
         // Don't fail the meeting start if LiveKit fails

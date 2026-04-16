@@ -3,7 +3,12 @@ import { ConfigService } from '@nestjs/config';
 import {
   AccessToken,
   RoomServiceClient,
+  TrackSource,
+  TrackType,
 } from 'livekit-server-sdk';
+
+const DEFAULT_MAX_PARTICIPANTS = 300;
+const DEFAULT_MAX_VIDEO_PUBLISHERS = 30;
 
 @Injectable({ scope: Scope.DEFAULT })
 export class LivekitService {
@@ -14,8 +19,15 @@ export class LivekitService {
   // Server 2 configuration
   private readonly httpUrl2: string;
   private readonly wsUrl2: string;
+  private readonly config: ConfigService;
+  private readonly basePublishSources: TrackSource[] = [
+    TrackSource.MICROPHONE,
+    TrackSource.SCREEN_SHARE,
+    TrackSource.SCREEN_SHARE_AUDIO,
+  ];
 
   constructor(config: ConfigService) {
+    this.config = config;
     this.apiKey = config.get<string>('LIVEKIT_API_KEY')!;
     this.apiSecret = config.get<string>('LIVEKIT_API_SECRET')!;
     
@@ -30,6 +42,30 @@ export class LivekitService {
     this.wsUrl2 = this.httpUrl2.replace('http', 'ws'); // wss://...
     
     // Log configuration on startup
+  }
+
+  private getConfigNumber(key: string, fallback: number): number {
+    const rawValue = this.config.get<string | number>(key);
+    const parsed = typeof rawValue === 'number' ? rawValue : Number(rawValue);
+    if (!Number.isFinite(parsed) || parsed <= 0) {
+      return fallback;
+    }
+    return parsed;
+  }
+
+  getMaxParticipants(): number {
+    return this.getConfigNumber('LIVEKIT_MAX_PARTICIPANTS', DEFAULT_MAX_PARTICIPANTS);
+  }
+
+  getMaxVideoPublishers(): number {
+    return this.getConfigNumber('LIVEKIT_MAX_VIDEO_PUBLISHERS', DEFAULT_MAX_VIDEO_PUBLISHERS);
+  }
+
+  private getPublishSources(allowCamera: boolean): TrackSource[] {
+    if (allowCamera) {
+      return [...this.basePublishSources, TrackSource.CAMERA];
+    }
+    return this.basePublishSources;
   }
 
   /**
@@ -85,6 +121,7 @@ export class LivekitService {
       });
 
       const canPublish = opts.meetingRole !== 'VIEWER';
+      const includeCamera = opts.meetingRole !== 'VIEWER';
       const grants = {
         roomJoin: true,
         room: opts.room,
@@ -92,6 +129,7 @@ export class LivekitService {
         canSubscribe: true,
         canPublishData: true,
         canUpdateOwnMetadata: true,
+        canPublishSources: canPublish ? this.getPublishSources(includeCamera) : undefined,
         roomAdmin: ['HOST', 'CO_HOST'].includes(opts.meetingRole),
         roomCreate: ['HOST', 'CO_HOST'].includes(opts.meetingRole),
         roomList: ['HOST', 'CO_HOST'].includes(opts.meetingRole),
@@ -114,7 +152,7 @@ export class LivekitService {
   }
 
   // Admin ops
-  createRoom(name: string, maxParticipants = 50) {
+  createRoom(name: string, maxParticipants = this.getMaxParticipants()) {
     const roomsClient = this.getRoomServiceClient(name);
     return roomsClient.createRoom({ name, maxParticipants, emptyTimeout: 600 });
   }
@@ -143,6 +181,43 @@ export class LivekitService {
   updateParticipantMetadata(room: string, identity: string, metadata: string) {
     const roomsClient = this.getRoomServiceClient(room);
     return roomsClient.updateParticipant(room, identity, { metadata });
+  }
+
+  async getCameraPublisherStats(roomId: string, identity?: string) {
+    const roomsClient = this.getRoomServiceClient(roomId);
+    const participants = await roomsClient.listParticipants(roomId);
+    let cameraPublisherCount = 0;
+    let isParticipantPublishing = false;
+
+    for (const participant of participants) {
+      const hasCameraTrack = participant.tracks?.some(
+        (track) =>
+          track.type === TrackType.VIDEO &&
+          track.source === TrackSource.CAMERA &&
+          !track.muted,
+      );
+      if (hasCameraTrack) {
+        cameraPublisherCount += 1;
+        if (identity && participant.identity === identity) {
+          isParticipantPublishing = true;
+        }
+      }
+    }
+
+    return { cameraPublisherCount, isParticipantPublishing };
+  }
+
+  async setCameraPublishPermission(roomId: string, identity: string, allowCamera: boolean) {
+    const roomsClient = this.getRoomServiceClient(roomId);
+    return roomsClient.updateParticipant(roomId, identity, {
+      permission: {
+        canPublish: true,
+        canSubscribe: true,
+        canPublishData: true,
+        canUpdateMetadata: true,
+        canPublishSources: this.getPublishSources(allowCamera),
+      },
+    });
   }
 
   // Client-side recording support (no server-side egress needed)
