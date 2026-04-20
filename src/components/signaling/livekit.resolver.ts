@@ -106,7 +106,7 @@ export class LivekitResolver {
   }
 
   @UseGuards(AuthGuard, RolesGuard)
-  @Roles(SystemRole.ADMIN)
+  @Roles(SystemRole.ADMIN, SystemRole.TUTOR)
   @Mutation(() => String, { name: 'endLivekitRoom' })
   async endLivekitRoom(@Args('meetingId') meetingId: string) {
     await this.lk.deleteRoom(meetingId);
@@ -114,7 +114,7 @@ export class LivekitResolver {
   }
 
   @UseGuards(AuthGuard, RolesGuard)
-  @Roles(SystemRole.ADMIN)
+  @Roles(SystemRole.ADMIN, SystemRole.TUTOR)
   @Mutation(() => String, { name: 'kickLivekitParticipant' })
   async kickLivekitParticipant(
     @Args('meetingId') meetingId: string,

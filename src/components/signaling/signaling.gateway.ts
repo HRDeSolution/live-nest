@@ -762,8 +762,9 @@ export class SignalingGateway
   ) {
     if (!client.user) return;
 
-    // Check if user has permission to mute others
-    if (client.user.systemRole !== SystemRole.ADMIN) {
+    // Check if user has permission to mute others (ADMIN or TUTOR)
+    const canForceMute = client.user.systemRole === SystemRole.ADMIN || client.user.systemRole === SystemRole.TUTOR;
+    if (!canForceMute) {
       client.emit('ERROR', { message: 'Insufficient permissions' });
       return;
     }
@@ -793,8 +794,9 @@ export class SignalingGateway
   ) {
     if (!client.user) return;
 
-    // Check if user has permission
-    if (client.user.systemRole !== SystemRole.ADMIN) {
+    // Check if user has permission (ADMIN or TUTOR)
+    const canForceCamera = client.user.systemRole === SystemRole.ADMIN || client.user.systemRole === SystemRole.TUTOR;
+    if (!canForceCamera) {
       client.emit('ERROR', { message: 'Insufficient permissions' });
       return;
     }
@@ -824,8 +826,9 @@ export class SignalingGateway
   ) {
     if (!client.user) return;
 
-    // Check if user has permission
-    if (client.user.systemRole !== SystemRole.ADMIN) {
+    // Check if user has permission (ADMIN or TUTOR)
+    const canKick = client.user.systemRole === SystemRole.ADMIN || client.user.systemRole === SystemRole.TUTOR;
+    if (!canKick) {
       client.emit('ERROR', { message: 'Insufficient permissions' });
       return;
     }

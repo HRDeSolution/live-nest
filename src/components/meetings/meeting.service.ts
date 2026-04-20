@@ -178,7 +178,9 @@ export class MeetingService {
           status: { $in: [ParticipantStatus.WAITING, ParticipantStatus.APPROVED, ParticipantStatus.ADMITTED, ParticipantStatus.LEFT] }
         });
 
-        if (user && user.systemRole === 'MEMBER') {
+        if (user && user.systemRole === SystemRole.ADMIN) {
+          // Admin sees ALL meetings (no filter restriction)
+        } else if (user && user.systemRole === 'MEMBER') {
           // For members, show:
           // 1. All LIVE meetings
           // 2. All SCHEDULED meetings
@@ -190,19 +192,16 @@ export class MeetingService {
           }
           
           filter.$or = [
-            // All LIVE meetings
             { status: MeetingStatus.LIVE },
-            // All SCHEDULED meetings
             { status: MeetingStatus.SCHEDULED },
-            // Meetings they participated in (any status)
             ...(meetingIdsToInclude.length > 0 ? [{ _id: { $in: meetingIdsToInclude } }] : [])
           ];
         } else {
-          // For non-members (tutors, admins), show meetings where they are host OR participant
+          // For tutors, show meetings where they are host, co-host, OR participant
           filter.$or = [
-            { hostId: userObjectId }, // Original tutor/creator
-            { currentHostId: userObjectId }, // Current host
-            { _id: { $in: participantMeetings } } // Meetings where user is a participant
+            { hostId: userObjectId },
+            { currentHostId: userObjectId },
+            { _id: { $in: participantMeetings } }
           ];
         }
       }

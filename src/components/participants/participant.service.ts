@@ -118,6 +118,26 @@ export class ParticipantService {
     return new Types.ObjectId(meetingId);
   }
 
+  private async validateHostOrCoHost(meeting: MeetingDocument, userId: string, action: string): Promise<void> {
+    const isHost = meeting.hostId &&
+      meeting.hostId.toString() === userId.toString();
+    const isCurrentHost = meeting.currentHostId &&
+      meeting.currentHostId.toString() === userId.toString();
+
+    if (isHost || isCurrentHost) return;
+
+    const coHostParticipant = await this.participantModel.findOne({
+      meetingId: this.buildMeetingIdQuery(meeting._id.toString()),
+      userId: new Types.ObjectId(userId),
+      role: { $in: [Role.HOST, Role.CO_HOST] },
+      status: { $in: [ParticipantStatus.ADMITTED, ParticipantStatus.APPROVED] },
+    });
+
+    if (!coHostParticipant) {
+      throw new ForbiddenException(`Only hosts and co-hosts can ${action}`);
+    }
+  }
+
   private ensureOpenSession(participant: ParticipantDocument, now: Date): void {
     const sessions = participant.sessions || [];
     const lastSession = sessions[sessions.length - 1];
@@ -418,13 +438,12 @@ export class ParticipantService {
       throw new NotFoundException('Participant not found');
     }
 
-    // Verify the user is the host of the meeting (either original or current host)
+    // Verify the user is a host or co-host of the meeting
     const meeting = await this.meetingModel.findById(participant.meetingId);
-    if (!meeting || !MeetingUtils.isCurrentMeetingHost(meeting, hostId)) {
-      throw new ForbiddenException(
-        'Only the meeting host can remove participants',
-      );
+    if (!meeting) {
+      throw new ForbiddenException('Meeting not found');
     }
+    await this.validateHostOrCoHost(meeting, hostId, 'remove participants');
 
     // Add user to ban list if they have a userId (not a guest)
     if (participant.userId) {
@@ -554,21 +573,17 @@ export class ParticipantService {
     const isCurrentHost = meeting.currentHostId ? MeetingUtils.isMeetingHost(meeting.currentHostId, userId) : false;
     const isHost = isOriginalHost || isCurrentHost; // User is host if they are either original or current host
 
-    // Hosts always get admitted directly, others go to waiting room if meeting not started
-    const shouldGoToWaitingRoom =
-      !isHost && meeting.status !== MeetingStatus.LIVE;
-
-
-
-    // Get user info to use real display name
+    // Get user info to use real display name and determine staff status
     let realDisplayName = displayName || 'Anonymous';
-    if (userId) {
-      const user = await this.memberModel.findById(userId);
-      if (user && user.displayName) {
-        realDisplayName = user.displayName;
-      } else {
-      }
+    const user = userId ? await this.memberModel.findById(userId) : null;
+    if (user && user.displayName) {
+      realDisplayName = user.displayName;
     }
+    const isStaff = !!(user && (user.systemRole === SystemRole.ADMIN || user.systemRole === SystemRole.TUTOR));
+
+    // Hosts and staff (ADMIN/TUTOR) are admitted directly, others go to waiting room if meeting not started
+    const shouldGoToWaitingRoom =
+      !isHost && !isStaff && meeting.status !== MeetingStatus.LIVE;
 
     // Check if user is already a participant
     // Check if user is already a participant
@@ -582,8 +597,13 @@ export class ParticipantService {
 
       if (existingParticipant) {
 
-        // Always refresh display name
+        // Always refresh display name and role
         existingParticipant.displayName = realDisplayName;
+        if (isHost) {
+          existingParticipant.role = Role.HOST;
+        } else if (isStaff) {
+          existingParticipant.role = Role.CO_HOST;
+        }
 
         const prevStatus = existingParticipant.status;
         const now = new Date();
@@ -614,8 +634,8 @@ export class ParticipantService {
           }
         }
 
-        if (isHost) {
-          // Host joins immediately
+        if (isHost || isStaff) {
+          // Host and staff (ADMIN/TUTOR as CO_HOST) join immediately
           existingParticipant.status = ParticipantStatus.ADMITTED;
           const sessionToAdd = {
             joinedAt: now,
@@ -629,7 +649,7 @@ export class ParticipantService {
             await this.meetingModel.findByIdAndUpdate(meetingId, { $inc: { participantCount: 1 } });
           }
         } else {
-          // Non-host behavior
+          // Non-host, non-staff behavior
           if (meeting.status !== MeetingStatus.LIVE) {
             // Meeting not started => force waiting even if they were previously admitted
             existingParticipant.status = ParticipantStatus.WAITING;
@@ -671,14 +691,14 @@ export class ParticipantService {
     }
 
 
-    // Determine participant role based on whether user is the host
-    const participantRole = isHost ? 'HOST' : 'PARTICIPANT';
+    // Determine participant role: creator=HOST, admin/tutor=CO_HOST, others=PARTICIPANT
+    const participantRole = isHost ? Role.HOST : (isStaff ? Role.CO_HOST : Role.PARTICIPANT);
 
 
     // Determine initial status based on waiting room logic
     const initialStatus = shouldGoToWaitingRoom ? ParticipantStatus.WAITING : ParticipantStatus.ADMITTED;
 
-    if (!isHost && initialStatus === ParticipantStatus.ADMITTED) {
+    if (!isHost && !isStaff && initialStatus === ParticipantStatus.ADMITTED) {
       const maxParticipants =
         meeting.maxParticipants || this.livekitService.getMaxParticipants();
       if (meeting.participantCount >= maxParticipants) {
@@ -2265,18 +2285,12 @@ export class ParticipantService {
   // Get all participants in waiting room for a meeting
   async getWaitingParticipants(meetingId: string, hostUserId: string) {
 
-    // Verify the user is the host
     const meeting = await this.meetingModel.findById(meetingId);
     if (!meeting) {
       throw new NotFoundException('Meeting not found');
     }
 
-    const isHost = meeting.hostId &&
-      meeting.hostId.toString() === hostUserId.toString();
-
-    if (!isHost) {
-      throw new ForbiddenException('Only the meeting host can view waiting participants');
-    }
+    await this.validateHostOrCoHost(meeting, hostUserId, 'view waiting participants');
 
     const waitingParticipants = await this.participantModel
       .find({
@@ -2306,18 +2320,12 @@ export class ParticipantService {
       throw new NotFoundException('Participant not found');
     }
 
-    // Verify the user is the host of this meeting
     const meeting = await this.meetingModel.findById(participant.meetingId);
     if (!meeting) {
       throw new NotFoundException('Meeting not found');
     }
 
-    const isHost = meeting.hostId &&
-      meeting.hostId.toString() === hostUserId.toString();
-
-    if (!isHost) {
-      throw new ForbiddenException('Only the meeting host can approve participants');
-    }
+    await this.validateHostOrCoHost(meeting, hostUserId, 'approve participants');
 
     // Check if participant is in waiting room
     if (participant.status !== ParticipantStatus.WAITING) {
@@ -2351,18 +2359,12 @@ export class ParticipantService {
       throw new NotFoundException('Participant not found');
     }
 
-    // Verify the user is the host of this meeting
     const meeting = await this.meetingModel.findById(participant.meetingId);
     if (!meeting) {
       throw new NotFoundException('Meeting not found');
     }
 
-    const isHost = meeting.hostId &&
-      meeting.hostId.toString() === hostUserId.toString();
-
-    if (!isHost) {
-      throw new ForbiddenException('Only the meeting host can reject participants');
-    }
+    await this.validateHostOrCoHost(meeting, hostUserId, 'reject participants');
 
     // Check if participant is in waiting room
     if (participant.status !== ParticipantStatus.WAITING) {
@@ -2380,18 +2382,12 @@ export class ParticipantService {
   // Admit all waiting participants (bulk approve)
   async admitAllWaitingParticipants(meetingId: string, hostUserId: string) {
 
-    // Verify the user is the host
     const meeting = await this.meetingModel.findById(meetingId);
     if (!meeting) {
       throw new NotFoundException('Meeting not found');
     }
 
-    const isHost = meeting.hostId &&
-      meeting.hostId.toString() === hostUserId.toString();
-
-    if (!isHost) {
-      throw new ForbiddenException('Only the meeting host can admit all participants');
-    }
+    await this.validateHostOrCoHost(meeting, hostUserId, 'admit all participants');
 
     // Find all waiting participants
     const waitingParticipants = await this.participantModel.find({
